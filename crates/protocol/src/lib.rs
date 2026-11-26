@@ -11,6 +11,20 @@ pub const TOKEN_HEADER: &str = "x-agentpass-token";
 /// Relying party id used for every passkey.
 pub const RP_ID: &str = "localhost";
 
+/// The only unlock durations offered, in seconds (15 min to 72 hours). A
+/// vault always locks again on its own; there is no open-ended unlock.
+pub const UNLOCK_DURATIONS_SECS: [u64; 6] =
+    [15 * 60, 3600, 8 * 3600, 24 * 3600, 48 * 3600, 72 * 3600];
+
+/// The shortest offered duration that covers `secs` (the longest if none does).
+pub fn snap_unlock_duration(secs: u64) -> u64 {
+    UNLOCK_DURATIONS_SECS
+        .iter()
+        .copied()
+        .find(|&d| d >= secs)
+        .unwrap_or(UNLOCK_DURATIONS_SECS[UNLOCK_DURATIONS_SECS.len() - 1])
+}
+
 /// Description of the pending browser flow, returned by `GET /api/flow`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -132,11 +146,9 @@ pub struct UnlockInfo {
     /// Random challenge (base64url).
     pub challenge: String,
     pub passkeys: Vec<PasskeyDescriptor>,
-    /// Unlock duration suggested by the agent, in seconds. `None` means no
-    /// suggestion was made.
+    /// Unlock duration suggested by the agent, in seconds (one of
+    /// [`UNLOCK_DURATIONS_SECS`]). `None` means no suggestion was made.
     pub suggested_duration_secs: Option<u64>,
-    /// Upper bound for custom durations, in seconds.
-    pub max_duration_secs: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -181,10 +193,8 @@ pub enum FlowCompletion {
     Unlocked {
         credential_id: String,
         prf_output: String,
-        /// How long the vault stays unlocked. `None` means until it is
-        /// locked explicitly (or the daemon stops, the user logs out or the
-        /// machine sleeps).
-        duration_secs: Option<u64>,
+        /// How long the vault stays unlocked; one of [`UNLOCK_DURATIONS_SECS`].
+        duration_secs: u64,
     },
     /// Passkey check that opens the editor.
     EditAuth {
@@ -243,13 +253,22 @@ mod tests {
         let c = FlowCompletion::Unlocked {
             credential_id: "abc".into(),
             prf_output: "def".into(),
-            duration_secs: None,
+            duration_secs: 3600,
         };
         let json = serde_json::to_value(&c).unwrap();
         assert_eq!(json["kind"], "unlocked");
-        assert_eq!(json["duration_secs"], serde_json::Value::Null);
+        assert_eq!(json["duration_secs"], 3600);
         let back: FlowCompletion = serde_json::from_value(json).unwrap();
         assert_eq!(back, c);
+    }
+
+    #[test]
+    fn durations_snap_to_the_next_tier() {
+        assert_eq!(snap_unlock_duration(1), 900);
+        assert_eq!(snap_unlock_duration(900), 900);
+        assert_eq!(snap_unlock_duration(901), 3600);
+        assert_eq!(snap_unlock_duration(2 * 3600), 8 * 3600);
+        assert_eq!(snap_unlock_duration(30 * 86400), 72 * 3600);
     }
 
     #[test]
@@ -283,7 +302,6 @@ mod tests {
             challenge: "c".into(),
             passkeys: vec![],
             suggested_duration_secs: Some(3600),
-            max_duration_secs: 7 * 86400,
         });
         let json = serde_json::to_value(&info).unwrap();
         assert_eq!(json["kind"], "unlock");

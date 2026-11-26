@@ -12,9 +12,9 @@
 </div>
 
 - **Vault in git:** `secrets.agentpass.toml`, names readable, values encrypted.
-- **Passkey unlock:** you pick how long (15 min … until locked). Sleep, logout and reboot lock it.
+- **Passkey unlock:** you pick how long (15 min, 1, 8, 24, 48 or 72 hours); it always locks again on its own. Sleep, logout and reboot lock it too.
 - **Plaintext only in RAM:** agents get values through a pipe or a child's env, never via files.
-- **Secrets enter only through your browser:** agents request them, you type them.
+- **Values never pass through the agent:** you type them in the browser, or the agent generates them or pipes them in from another command, while the vault stays locked.
 
 ```sh
 agentpass get GITHUB_TOKEN | gh auth login --with-token
@@ -65,9 +65,11 @@ Set up agentpass (https://github.com/traumventures/agentpass) for me and show me
 |---|---|
 | `setup [--name N]` | Create `secrets.agentpass.toml`, register a passkey |
 | `request KEY [-d DESC] [--reason R]` | Ask the user for a secret (`wait` prints the final name they chose) |
+| `generate KEY [-d DESC] [-l LEN] [--charset C] [-- cmd]` | Store a random value without unlocking; optionally hand it to `cmd` as env var (kept only if `cmd` succeeds) |
+| `cmd \| set KEY [-d DESC]` | Store a value from stdin without unlocking |
 | `edit` | Passkey-protected editor: add, change, rename, delete secrets and folders |
 | `list [--json]` | Names and descriptions (works while locked) |
-| `unlock [--suggest 1h\|forever]` · `wait` | Print an unlock link · block until unlocked |
+| `unlock [--suggest 15m\|1h\|8h\|24h\|48h\|72h]` · `wait` | Print an unlock link · block until unlocked |
 | `wait FLOW_ID` | Block until a browser step (setup, request, edit) is done; prints its result |
 | `get KEY` | Value to stdout, for piping (refuses a terminal unless `--reveal`) |
 | `run -e KEY -e NAME=KEY -- cmd` | Run `cmd` with secrets as env vars |
@@ -77,7 +79,7 @@ Set up agentpass (https://github.com/traumventures/agentpass) for me and show me
 
 Exit codes: `0` ok · `1` error/declined · `2` usage or several vaults · `3` locked · `4` not found · `5` timeout.
 
-There is deliberately no CLI command that writes a secret.
+Writing needs no unlock: values are sealed to the vault's public key. `generate` and `set` never print the value and replace an existing name only with `--force`. There is deliberately no command that takes a value as an argument.
 
 ## Vaults and folders
 

@@ -119,7 +119,7 @@ impl Sandbox {
 
     /// Requests an unlock with the CLI and completes it over HTTP, exactly
     /// as the web UI would after the passkey ceremony.
-    pub fn unlock(&self, duration_secs: Option<u64>) {
+    pub fn unlock(&self, duration_secs: u64) {
         let out = self.run(&["unlock"], None);
         assert!(
             out.status.success(),

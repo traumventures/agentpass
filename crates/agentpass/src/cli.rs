@@ -6,7 +6,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 
 use crate::ipc::{Client, DaemonError, ErrorCode, FlowState, Request, Response, VaultStatus};
@@ -30,8 +30,11 @@ Typical agent workflow:
 
 Teach your coding agent: `agentpass init-skill` (or `agentpass skill`).
 
-Secrets are only ever added or changed in the browser: `agentpass request KEY`
-(you propose, the user fills in the value) or `agentpass edit` (the user's editor).
+Adding secrets works while locked and nobody sees the value:
+  agentpass generate production/DB_PASSWORD   # random value, stored encrypted
+  some-cli create-token | agentpass set CI_TOKEN   # store a command's output
+  agentpass request KEY                       # the user types it in the browser
+Renaming, deleting and reorganising: `agentpass edit` (the user's editor).
 
 Never capture a secret into your own context: pipe `get` straight into the
 command that needs it, or use `run` to pass it as an environment variable.
@@ -75,8 +78,7 @@ enum Command {
     #[command(subcommand)]
     Passkey(PasskeyCommand),
     /// Open the secrets editor in the browser: add, change, rename and
-    /// delete secrets and folders (asks for your passkey). This is the only
-    /// way to change secrets.
+    /// delete secrets and folders (asks for your passkey).
     Edit {
         #[command(flatten)]
         browser: BrowserArgs,
@@ -96,6 +98,46 @@ enum Command {
         #[command(flatten)]
         browser: BrowserArgs,
     },
+    /// Generate a random secret and store it. Works while locked; the value
+    /// is never printed. With `-- COMMAND`, also runs the command with the
+    /// new value in its environment (e.g. to set a database password) and
+    /// keeps the secret only if the command succeeds.
+    Generate {
+        /// Name, with folders if any (e.g. production/DB_PASSWORD).
+        key: String,
+        #[arg(short, long)]
+        description: Option<String>,
+        /// Number of characters.
+        #[arg(short, long, default_value_t = 32)]
+        length: usize,
+        /// Characters to draw from.
+        #[arg(long, value_enum, default_value_t = Charset::Alnum)]
+        charset: Charset,
+        /// Replace an existing secret with this name.
+        #[arg(long)]
+        force: bool,
+        /// Environment variable for COMMAND (default: the last part of KEY).
+        #[arg(short = 'e', long = "env", value_name = "NAME", requires = "command")]
+        env: Option<String>,
+        /// Command to run with the new value (after `--`).
+        #[arg(last = true)]
+        command: Vec<OsString>,
+    },
+    /// Store a secret read from stdin, e.g. piped from the command that
+    /// created it. Works while locked; the value is never printed. One
+    /// trailing newline is removed.
+    Set {
+        /// Name, with folders if any (e.g. production/STRIPE_KEY).
+        key: String,
+        #[arg(short, long)]
+        description: Option<String>,
+        /// Replace an existing secret with this name.
+        #[arg(long)]
+        force: bool,
+        /// Keep a trailing newline.
+        #[arg(long)]
+        keep_newline: bool,
+    },
     /// List secret names and descriptions. Works while locked.
     #[command(alias = "ls")]
     List {
@@ -104,8 +146,9 @@ enum Command {
     },
     /// Request an unlock: prints a link for the user to open; returns at once.
     Unlock {
-        /// Suggest how long to stay unlocked (e.g. 30m, 1h, 8h, or "forever").
-        /// The user decides on the page.
+        /// Suggest how long to stay unlocked: 15m, 1h, 8h, 24h, 48h or 72h
+        /// (other values round up to the next of these). The user decides on
+        /// the page; the vault always locks again on its own.
         #[arg(long, value_name = "DURATION")]
         suggest: Option<String>,
         /// Open the link in the default browser.
@@ -222,6 +265,73 @@ struct BrowserArgs {
     /// With --wait: how long to wait.
     #[arg(long, default_value = "60m", value_name = "DURATION")]
     timeout: String,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Charset {
+    /// Letters and digits.
+    Alnum,
+    /// Letters, digits and `-_.~!@#%^+=`.
+    Symbols,
+    /// Lowercase hexadecimal.
+    Hex,
+    /// Digits only.
+    Digits,
+}
+
+impl Charset {
+    fn alphabet(self) -> &'static [u8] {
+        const ALNUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        match self {
+            Charset::Alnum => ALNUM,
+            Charset::Symbols => {
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~!@#%^+="
+            }
+            Charset::Hex => b"0123456789abcdef",
+            Charset::Digits => b"0123456789",
+        }
+    }
+}
+
+fn valid_env_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Stores `value` under `key` (load, change and save under the vault lock).
+/// Returns the entry it replaced, if any.
+fn store_secret(
+    v: &Vault,
+    key: &str,
+    value: &[u8],
+    description: Option<String>,
+    force: bool,
+) -> Result<Option<vault::SecretEntry>> {
+    vault::validate_key_name(key).map_err(|e| exit(EXIT_USAGE, e.to_string()))?;
+    let _guard = vault::lock_for_update(&v.path)?;
+    let mut v = Vault::load(&v.path)?;
+    let previous = v.file.secrets.get(key).cloned();
+    if previous.is_some() && !force {
+        return Err(exit(
+            EXIT_USAGE,
+            format!("{key} already exists; pass --force to replace it"),
+        ));
+    }
+    v.set_secret(key, value, description)?;
+    v.save()?;
+    Ok(previous)
+}
+
+/// Undoes [`store_secret`]: puts back the replaced entry or removes the new one.
+fn restore_secret(v: &Vault, key: &str, previous: Option<vault::SecretEntry>) -> Result<()> {
+    let _guard = vault::lock_for_update(&v.path)?;
+    let mut v = Vault::load(&v.path)?;
+    match previous {
+        Some(entry) => v.file.secrets.insert(key.to_owned(), entry),
+        None => v.file.secrets.remove(key),
+    };
+    v.save()
 }
 
 /// An error with a specific exit code.
@@ -385,6 +495,117 @@ fn run(cli: Cli) -> Result<i32> {
                 )),
             }
         }
+        Command::Generate {
+            key,
+            description,
+            length,
+            charset,
+            force,
+            env,
+            command,
+        } => {
+            if length == 0 {
+                return Err(exit(EXIT_USAGE, "--length must be at least 1"));
+            }
+            let env_name = env.unwrap_or_else(|| key.rsplit('/').next().unwrap_or(&key).to_owned());
+            if !command.is_empty() && !valid_env_name(&env_name) {
+                return Err(exit(
+                    EXIT_USAGE,
+                    format!("invalid environment variable name {env_name:?}; pass --env NAME"),
+                ));
+            }
+            let v = locate(vault_arg)?;
+            let _ = secmem::deny_same_user_inspection();
+            let value = crate::crypto::random_secret(length, charset.alphabet())?;
+            let previous = store_secret(&v, &key, value.as_slice(), description, force)?;
+            let what = if previous.is_some() {
+                "Replaced"
+            } else {
+                "Stored"
+            };
+            if command.is_empty() {
+                eprintln!(
+                    "{what} {key} ({length} random characters) in vault {}",
+                    v.name()
+                );
+                return Ok(EXIT_OK);
+            }
+            // Written before the command runs so the value can't get lost;
+            // rolled back if the command fails.
+            let status = std::process::Command::new(&command[0])
+                .args(&command[1..])
+                .env(&env_name, std::ffi::OsStr::from_bytes(value.as_slice()))
+                .status();
+            drop(value);
+            match status {
+                Ok(s) if s.success() => {
+                    eprintln!(
+                        "{what} {key} in vault {}; {:?} succeeded",
+                        v.name(),
+                        command[0]
+                    );
+                    Ok(EXIT_OK)
+                }
+                other => {
+                    restore_secret(&v, &key, previous)?;
+                    eprintln!(
+                        "agentpass: {:?} failed; {key} was left as it was",
+                        command[0]
+                    );
+                    match other {
+                        Ok(s) => Ok(s.code().unwrap_or(EXIT_ERROR)),
+                        Err(e) => bail!("running {:?}: {e}", command[0]),
+                    }
+                }
+            }
+        }
+        Command::Set {
+            key,
+            description,
+            force,
+            keep_newline,
+        } => {
+            let stdin = std::io::stdin();
+            if stdin.is_terminal() {
+                return Err(exit(
+                    EXIT_USAGE,
+                    "pipe the value in, e.g. `some-command | agentpass set KEY`; to type it yourself use `agentpass request KEY` or `agentpass edit`",
+                ));
+            }
+            let v = locate(vault_arg)?;
+            let _ = secmem::deny_same_user_inspection();
+            let mut value = read_secret(&mut stdin.lock())?;
+            if !keep_newline {
+                let len = value.len();
+                let cut = {
+                    let s = value.as_slice();
+                    if s.ends_with(b"\r\n") {
+                        2
+                    } else {
+                        usize::from(s.ends_with(b"\n"))
+                    }
+                };
+                value.truncate(len - cut);
+            }
+            if value.is_empty() {
+                return Err(exit(
+                    EXIT_USAGE,
+                    "the value on stdin is empty; nothing stored",
+                ));
+            }
+            let previous = store_secret(&v, &key, value.as_slice(), description, force)?;
+            eprintln!(
+                "{} {key} ({} bytes) in vault {}",
+                if previous.is_some() {
+                    "Replaced"
+                } else {
+                    "Stored"
+                },
+                value.len(),
+                v.name()
+            );
+            Ok(EXIT_OK)
+        }
         Command::Edit { browser } => {
             let v = locate(vault_arg)?;
             let client = Client::connect_or_spawn()?;
@@ -449,8 +670,13 @@ fn run(cli: Cli) -> Result<i32> {
             let v = locate(vault_arg)?;
             let suggest_secs = match suggest.as_deref().map(str::trim) {
                 None => None,
-                Some("forever" | "until-locked" | "never") => Some(0),
-                Some(s) => Some(parse_duration(s)?.as_secs().max(60)),
+                Some("forever" | "until-locked" | "never") => return Err(exit(
+                    EXIT_USAGE,
+                    "vaults always lock again on their own; suggest 15m, 1h, 8h, 24h, 48h or 72h",
+                )),
+                Some(s) => Some(agentpass_protocol::snap_unlock_duration(
+                    parse_duration(s)?.as_secs(),
+                )),
             };
             let client = Client::connect_or_spawn()?;
             if !force {
@@ -550,10 +776,7 @@ fn run(cli: Cli) -> Result<i32> {
                 let (name, key) = spec
                     .split_once('=')
                     .unwrap_or((spec.rsplit('/').next().unwrap_or(spec), spec));
-                if name.is_empty()
-                    || name.starts_with(|c: char| c.is_ascii_digit())
-                    || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                {
+                if !valid_env_name(name) {
                     return Err(exit(
                         EXIT_USAGE,
                         format!("invalid environment variable name {name:?}; use NAME=KEY"),
@@ -714,6 +937,34 @@ fn run(cli: Cli) -> Result<i32> {
             Ok(EXIT_OK)
         }
     }
+}
+
+/// Reads all of `r` into locked memory (at most [`crate::crypto::MAX_VALUE_LEN`] bytes).
+fn read_secret(r: &mut impl std::io::Read) -> Result<SecureBuf> {
+    let max = crate::crypto::MAX_VALUE_LEN;
+    let mut buf = SecureBuf::new(4096)?;
+    let mut len = 0;
+    loop {
+        if len == buf.len() {
+            if len > max {
+                return Err(exit(
+                    EXIT_USAGE,
+                    format!("the value is too large (max {max} bytes)"),
+                ));
+            }
+            let mut bigger = SecureBuf::new((len * 2).min(max + 1))?;
+            bigger.as_mut_slice()[..len].copy_from_slice(buf.as_slice());
+            buf = bigger;
+        }
+        match r.read(&mut buf.as_mut_slice()[len..]) {
+            Ok(0) => break,
+            Ok(n) => len += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e).context("reading the value from stdin"),
+        }
+    }
+    buf.truncate(len);
+    Ok(buf)
 }
 
 fn locked(v: &Vault) -> anyhow::Error {

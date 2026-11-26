@@ -27,8 +27,6 @@ use crate::vault::{self, PasskeyEntry, Vault, VaultFile};
 use agentpass_protocol as proto;
 
 pub const DEFAULT_PORT: u16 = 47117;
-/// Longest custom unlock duration the web UI accepts.
-pub const MAX_DURATION: Duration = Duration::from_secs(30 * 24 * 3600);
 const FLOW_TTL: Duration = Duration::from_secs(60 * 60);
 const FLOW_MAX_ATTEMPTS: u32 = 5;
 const RESULT_TTL: Duration = Duration::from_secs(3600);
@@ -47,7 +45,7 @@ struct Unlocked {
     path: PathBuf,
     name: String,
     unlocked_at: SystemTime,
-    expires: Option<Instant>,
+    expires: Instant,
 }
 
 enum FlowKind {
@@ -200,12 +198,12 @@ impl Daemon {
     fn reap(&self) -> bool {
         let now = Instant::now();
         let mut st = self.lock_state();
-        st.unlocked.retain(|_, u| match u.expires {
-            Some(t) if t <= now => {
+        st.unlocked.retain(|_, u| {
+            let keep = u.expires > now;
+            if !keep {
                 log!("auto-locked vault {} (time is up)", u.name);
-                false
             }
-            _ => true,
+            keep
         });
         let expired: Vec<String> = st
             .flows
@@ -229,7 +227,7 @@ impl Daemon {
         let mut out: Vec<VaultStatus> = st
             .unlocked
             .iter()
-            .filter(|(_, u)| u.expires.is_none_or(|t| t > now))
+            .filter(|(_, u)| u.expires > now)
             .map(|(id, u)| VaultStatus {
                 vault_id: id.clone(),
                 name: u.name.clone(),
@@ -238,7 +236,7 @@ impl Daemon {
                     .unlocked_at
                     .duration_since(SystemTime::UNIX_EPOCH)
                     .map_or(0, |d| d.as_secs()),
-                expires_in_secs: u.expires.map(|t| t.duration_since(now).as_secs().max(1)),
+                expires_in_secs: Some(u.expires.duration_since(now).as_secs().max(1)),
             })
             .collect();
         out.sort_by(|a, b| a.path.cmp(&b.path));
@@ -362,7 +360,7 @@ impl Daemon {
                 }
                 let kind = FlowKind::Unlock {
                     vault_id: v.id().to_owned(),
-                    suggest_secs: suggest_secs.map(|s| s.min(MAX_DURATION.as_secs())),
+                    suggest_secs: suggest_secs.map(proto::snap_unlock_duration),
                 };
                 self.start_flow(v.path, kind, "unlock")
             }
@@ -544,7 +542,6 @@ impl Daemon {
                         })
                         .collect(),
                     suggested_duration_secs: *suggest_secs,
-                    max_duration_secs: MAX_DURATION.as_secs(),
                 })
             }
             FlowKind::Edit { .. } => {
@@ -597,6 +594,7 @@ impl Daemon {
         else {
             return Err(Fail::invalid("confirm with your passkey first"));
         };
+        let _guard = vault::lock_for_update(&flow.vault_path)?;
         let mut v = load_vault(&flow.vault_path)?;
         if v.id() != vault_id {
             return Err(Fail::internal("the vault file changed identity"));
@@ -814,6 +812,7 @@ fn provide_secret(
     if value.is_empty() {
         return Err(Fail::invalid("the value is empty"));
     }
+    let _guard = vault::lock_for_update(&flow.vault_path)?;
     let mut v = load_vault(&flow.vault_path)?;
     if v.id() != vault_id {
         return Err(Fail::internal("the vault file changed identity"));
@@ -981,22 +980,18 @@ fn complete_unlock(
     token: &str,
     credential_id: &str,
     prf: &[u8],
-    duration_secs: Option<u64>,
+    duration_secs: u64,
 ) -> Result<String, Fail> {
     let flow = &st.flows[token];
     let FlowKind::Unlock { vault_id, .. } = &flow.kind else {
         return Err(Fail::invalid("this link is for registering a passkey"));
     };
-    let duration = match duration_secs {
-        None => None,
-        Some(0) => return Err(Fail::invalid("duration must be positive")),
-        Some(s) if s > MAX_DURATION.as_secs() => {
-            return Err(Fail::invalid(
-                "duration is longer than 30 days; choose \"Until locked\" instead",
-            ))
-        }
-        Some(s) => Some(Duration::from_secs(s)),
-    };
+    if !proto::UNLOCK_DURATIONS_SECS.contains(&duration_secs) {
+        return Err(Fail::invalid(
+            "choose one of the offered durations (15 min, 1, 8, 24, 48 or 72 hours)",
+        ));
+    }
+    let duration = Duration::from_secs(duration_secs);
     let v = load_vault(&flow.vault_path)?;
     if v.id() != vault_id {
         return Err(Fail::internal("the vault file changed identity"));
@@ -1025,16 +1020,13 @@ fn complete_unlock(
             path: v.path.clone(),
             name: name.clone(),
             unlocked_at: SystemTime::now(),
-            expires: duration.map(|d| Instant::now() + d),
+            expires: Instant::now() + duration,
         },
     );
-    Ok(match duration {
-        Some(d) => format!(
-            "Unlocked vault {name} with \"{label}\" for {}",
-            humantime::format_duration(d)
-        ),
-        None => format!("Unlocked vault {name} with \"{label}\" until locked"),
-    })
+    Ok(format!(
+        "Unlocked vault {name} with \"{label}\" for {}",
+        humantime::format_duration(duration)
+    ))
 }
 
 // ---- process / server plumbing ---------------------------------------------

@@ -12,9 +12,9 @@ agentpass keeps secrets in a `*.agentpass.toml` vault (default `secrets.agentpas
 1. **Never put a secret value into your context.** Don't print, echo, `cat`, log or write it to a file, and don't capture `agentpass get` output into something you read. Pass it straight to the command that needs it:
    - pipe it: `agentpass get KEY | some-command --password-stdin`
    - or as a child process's environment: `agentpass run -e KEY -- some-command args`
-2. **Secrets are only ever added or changed in the browser.** There is no CLI command for it, and you must not create another way:
+2. **Values never pass through you.** You may add secrets yourself, but only with `agentpass generate` (random value) or by piping another command's output into `agentpass set` (see below). Beyond that:
    - never ask the user to paste a secret into the chat, a terminal, a file, an env var or a script;
-   - never write values into the vault file, `.env` files or anything else yourself;
+   - never type a value into a command line (`echo sk_... | agentpass set` puts it in your context and shell history), and never write values into the vault file, `.env` files or anything else yourself;
    - if the user offers to paste a secret here, decline and use `agentpass request` instead.
 3. **Never run `agentpass get --reveal`** and never edit the vault file by hand.
 4. **Only the user unlocks.** You request an unlock and wait; the user chooses how long it stays unlocked.
@@ -26,7 +26,7 @@ agentpass list                      # names (with folders) + descriptions; works
 agentpass status                    # exit 0 = unlocked, 3 = locked
 ```
 
-If the vault is locked (any command exits with code **3**), follow the browser-step pattern below with `agentpass unlock --suggest 1h` (suggest `30m`, `1h`, `8h` or `forever` to fit the task; the user decides).
+If the vault is locked (any command exits with code **3**), follow the browser-step pattern below with `agentpass unlock --suggest 1h` (suggest `15m`, `1h`, `8h`, `24h`, `48h` or `72h` to fit the task; the user decides, and the vault always locks again on its own).
 
 Then use the secret:
 
@@ -39,6 +39,23 @@ agentpass run -e NPM_TOKEN -- npm publish
 `run -e NAME=KEY` exports secret `KEY` as variable `NAME`; `-e production/DB_PASSWORD` exports `DB_PASSWORD`. `run` exits with the command's own exit code. When done, run `agentpass lock` unless the user wants it to stay unlocked.
 
 ## Asking for a new secret
+
+First check whether you can create it yourself; both work while the vault is locked, need no browser step, and replace existing names only with `--force`:
+
+```sh
+# A new password, key or token you choose (database user, webhook secret, …):
+agentpass generate production/DB_PASSWORD -d "Postgres app user"          # 32 letters/digits
+agentpass generate WEBHOOK_SECRET --charset hex --length 64
+# Generate and hand it straight to the command that needs it; the secret is
+# kept only if the command succeeds:
+# (the value is in $SESSION_SECRET, named after the last part of the key; -e NAME to change)
+agentpass generate production/SESSION_SECRET -- sh -c 'printf %s "$SESSION_SECRET" | wrangler secret put SESSION_SECRET'
+
+# A credential another command prints (API key creation, token exchange, …):
+some-cli tokens create --json | jq -r .token | agentpass set production/SOME_TOKEN -d "..."
+```
+
+Only ask the user when the value exists only on their side (a key from a dashboard, a password they know):
 
 ```sh
 agentpass request production/STRIPE_KEY -d "Stripe live secret key" --reason "deploy needs to charge cards"

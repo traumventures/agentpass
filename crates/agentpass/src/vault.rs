@@ -162,6 +162,23 @@ pub fn write_atomic(path: &Path, file: &VaultFile) -> Result<()> {
     result.with_context(|| format!("writing vault {}", path.display()))
 }
 
+/// Exclusive lock for a load-modify-save of the vault at `path`, held until
+/// the returned guard is dropped. Locks the vault's directory: the file
+/// itself is replaced by rename on every save, so a lock on it would not
+/// serialise writers.
+pub fn lock_for_update(path: &Path) -> Result<std::fs::File> {
+    use std::os::unix::io::AsRawFd;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let f = std::fs::File::open(dir)
+        .with_context(|| format!("opening {} to lock the vault", dir.display()))?;
+    // SAFETY: valid fd owned by `f`.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("locking {}", dir.display()));
+    }
+    Ok(f)
+}
+
 /// Default vault name: the directory name, plus the file's prefix unless it
 /// is the default `secrets` (`my-project`, `my-project/prod`).
 pub fn default_name(path: &Path) -> String {

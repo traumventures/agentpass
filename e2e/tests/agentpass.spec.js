@@ -81,9 +81,11 @@ test("setup, set, unlock with a chosen duration, get, run, lock", async ({ page 
 
     // The agent requests an unlock and blocks; the user picks 15 minutes.
     const waiter = ap.start(["wait", "--timeout", "60s"]);
+    // 2h is not offered: it rounds up to the next tier (8 hours).
     await unlockVia(page, ap, ["--suggest", "2h"], async (p) => {
-      await expect(p.getByText("Your agent suggested: 2 hours")).toBeVisible();
-      await expect(p.getByLabel("Custom duration")).toHaveValue("2");
+      await expect(p.getByText("Your agent suggested: 8 hours")).toBeVisible();
+      await expect(p.getByRole("radio", { checked: true })).toHaveAccessibleName(/(^|\s)8 h$/);
+      await expect(p.getByText("Until locked")).toHaveCount(0);
       await p.getByText("15 min").click();
     });
     r = await waiter.done;
@@ -122,18 +124,20 @@ test("setup, set, unlock with a chosen duration, get, run, lock", async ({ page 
   }
 });
 
-test("until locked, backup passkey enrollment and removal", async ({ page }) => {
+test("longest unlock, backup passkey enrollment and removal", async ({ page }) => {
   const ap = await sandbox();
   try {
     const first = await virtualAuthenticator(page);
     await setupVault(page, ap, "Primary");
     await provideVia(page, ap, ["API_KEY"], (p) => p.getByLabel("Value").fill("k-123"));
 
-    await unlockVia(page, ap, ["--suggest", "forever"], async (p) => {
-      await expect(p.getByText("Your agent suggested: until locked")).toBeVisible();
+    let r = await ap.run(["unlock", "--suggest", "forever"]);
+    expect(r.code).toBe(2);
+    await unlockVia(page, ap, ["--suggest", "72h"], async (p) => {
+      await expect(p.getByText("Your agent suggested: 72 hours")).toBeVisible();
     });
-    let r = await ap.run(["status", "--json"]);
-    expect(JSON.parse(r.stdout).expires_in_secs).toBeNull();
+    r = await ap.run(["status", "--json"]);
+    expect(JSON.parse(r.stdout).expires_in_secs).toBeGreaterThan(71 * 3600);
 
     // Enroll a backup on a second authenticator.
     await first.remove();
@@ -194,7 +198,7 @@ test("web server rejects foreign origins, hosts and missing tokens", async ({ pa
     const url = new URL(unlock.stdout.trim());
     const token = url.hash.slice(1);
     const base = `http://localhost:${ap.port}`;
-    const body = { kind: "unlocked", credential_id: "AA", prf_output: "AA", duration_secs: 60 };
+    const body = { kind: "unlocked", credential_id: "AA", prf_output: "AA", duration_secs: 900 };
 
     let r = await request.post(`${base}/api/flow/complete`, {
       headers: { "x-agentpass-token": token, origin: "http://evil.example" },

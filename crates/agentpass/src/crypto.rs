@@ -48,6 +48,33 @@ pub fn random_bytes<const N: usize>() -> Result<[u8; N], CryptoError> {
     Ok(out)
 }
 
+/// A uniformly random string of `len` characters from `alphabet` (at most
+/// 256 distinct bytes), generated straight into locked memory.
+pub fn random_secret(len: usize, alphabet: &[u8]) -> Result<SecureBuf, CryptoError> {
+    assert!(!alphabet.is_empty() && alphabet.len() <= 256);
+    if len > MAX_VALUE_LEN {
+        return Err(CryptoError::TooLarge);
+    }
+    // Rejection sampling: bytes at or above `limit` would bias the result.
+    let limit = 256 - 256 % alphabet.len();
+    let mut out = SecureBuf::new(len)?;
+    let mut pool = Zeroizing::new([0u8; 64]);
+    let mut i = 0;
+    while i < len {
+        getrandom::getrandom(pool.as_mut()).map_err(|e| CryptoError::Random(e.to_string()))?;
+        for &b in pool.iter() {
+            if i == len {
+                break;
+            }
+            if (b as usize) < limit {
+                out.as_mut_slice()[i] = alphabet[b as usize % alphabet.len()];
+                i += 1;
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub fn b64url(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
@@ -340,6 +367,20 @@ mod tests {
             seal_value(&p, "v", "K", &big),
             Err(CryptoError::TooLarge)
         ));
+    }
+
+    #[test]
+    fn random_secrets_use_the_alphabet_and_differ() {
+        let a = random_secret(40, b"abc").unwrap();
+        let b = random_secret(40, b"abc").unwrap();
+        assert_eq!(a.as_slice().len(), 40);
+        assert!(a.as_slice().iter().all(|c| b"abc".contains(c)));
+        assert_ne!(a.as_slice(), b.as_slice());
+        assert_eq!(random_secret(0, b"x").unwrap().as_slice(), b"");
+        // Every character of a 62-letter alphabet shows up in a long sample.
+        let alnum = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        let s = random_secret(5000, alnum).unwrap();
+        assert!(alnum.iter().all(|c| s.as_slice().contains(c)));
     }
 
     #[test]

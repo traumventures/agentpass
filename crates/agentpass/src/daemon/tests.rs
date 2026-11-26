@@ -51,7 +51,7 @@ fn setup_vault(d: &Daemon, dir: &Path, prf: &[u8; 32]) -> PathBuf {
     path
 }
 
-fn unlock(d: &Daemon, path: &Path, prf: &[u8; 32], secs: Option<u64>) -> Result<String, Fail> {
+fn unlock(d: &Daemon, path: &Path, prf: &[u8; 32], secs: u64) -> Result<String, Fail> {
     let (resp, _) = d
         .handle(Request::Unlock {
             vault_path: path.to_owned(),
@@ -93,16 +93,17 @@ fn setup_set_unlock_get_lock() {
     let e = get(&d, &path, "TOKEN").unwrap_err();
     assert_eq!(e.code, ErrorCode::Locked);
 
-    let e = unlock(&d, &path, &[1u8; 32], Some(60)).unwrap_err();
+    let e = unlock(&d, &path, &[1u8; 32], 900).unwrap_err();
     assert_eq!(e.code, ErrorCode::Invalid);
 
-    unlock(&d, &path, &prf, None).unwrap();
+    unlock(&d, &path, &prf, 3600).unwrap();
     assert_eq!(get(&d, &path, "TOKEN").unwrap(), b"s3cr3t");
     assert_eq!(
         get(&d, &path, "NOPE").unwrap_err().code,
         ErrorCode::NotFound
     );
-    assert_eq!(d.statuses()[0].expires_in_secs, None);
+    let left = d.statuses()[0].expires_in_secs.unwrap();
+    assert!((3590..=3600).contains(&left), "{left}");
 
     let (resp, _) = d
         .handle(Request::Lock {
@@ -119,19 +120,19 @@ fn duration_expires_and_bounds_are_enforced() {
     let d = daemon();
     let prf = [7u8; 32];
     let path = setup_vault(&d, dir.path(), &prf);
-    assert_eq!(
-        unlock(&d, &path, &prf, Some(0)).unwrap_err().code,
-        ErrorCode::Invalid
-    );
-    assert_eq!(
-        unlock(&d, &path, &prf, Some(MAX_DURATION.as_secs() + 1))
-            .unwrap_err()
-            .code,
-        ErrorCode::Invalid
-    );
-    unlock(&d, &path, &prf, Some(1)).unwrap();
+    // Only the offered tiers are accepted; there is no open-ended unlock.
+    for bad in [0, 1, 600, 7200, 96 * 3600, u64::MAX] {
+        assert_eq!(
+            unlock(&d, &path, &prf, bad).unwrap_err().code,
+            ErrorCode::Invalid,
+            "{bad}"
+        );
+    }
+    unlock(&d, &path, &prf, 72 * 3600).unwrap();
     assert_eq!(d.statuses().len(), 1);
-    std::thread::sleep(Duration::from_millis(1100));
+    for u in d.lock_state().unlocked.values_mut() {
+        u.expires = Instant::now();
+    }
     d.reap();
     assert!(d.statuses().is_empty());
 }
@@ -155,7 +156,7 @@ fn too_many_failed_attempts_burn_the_link() {
             FlowCompletion::Unlocked {
                 credential_id: CRED.into(),
                 prf_output: crypto::b64url(&[0u8; 32]),
-                duration_secs: Some(60),
+                duration_secs: 900,
             },
         );
         assert!(r.is_err());
@@ -183,7 +184,7 @@ fn enroll_adds_a_second_passkey_that_unlocks() {
         })
         .unwrap_err();
     assert_eq!(e.code, ErrorCode::Locked);
-    unlock(&d, &path, &prf, Some(600)).unwrap();
+    unlock(&d, &path, &prf, 900).unwrap();
     let (resp, _) = d
         .handle(Request::Enroll {
             vault_path: path.clone(),
@@ -221,7 +222,7 @@ fn enroll_adds_a_second_passkey_that_unlocks() {
         FlowCompletion::Unlocked {
             credential_id: "c2Vjb25k".into(),
             prf_output: crypto::b64url(&prf2),
-            duration_secs: None,
+            duration_secs: 3600,
         },
     )
     .unwrap();

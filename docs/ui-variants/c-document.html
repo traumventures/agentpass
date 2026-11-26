@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>agentpass · c-document</title>
+<style>
+* { box-sizing: border-box; }
+body { margin: 0; -webkit-font-smoothing: antialiased; }
+main { max-width: 34rem; margin: 0 auto; padding: 3rem 1.25rem; min-height: 100vh; display: flex; flex-direction: column; justify-content: center; }
+.brand { display: flex; align-items: center; gap: .5rem; margin-bottom: 1.25rem; }
+.logo { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; }
+.logo .dot { fill: currentColor; stroke: none; }
+h1 { margin: 0 0 .5rem; }
+p { margin: 0; }
+.lead { margin-bottom: 1.5rem; }
+.vault { display: grid; grid-template-columns: 4.5rem 1fr; gap: .35rem 1rem; margin: 0 0 1rem; }
+.vault dt, .vault dd { margin: 0; }
+.vault dd { overflow-wrap: anywhere; }
+.tree, .tree ul { list-style: none; margin: 0; padding: 0; }
+.tree ul { padding-left: 1.1rem; }
+.tree li { padding: .12rem 0; }
+.tree li em { font-style: normal; margin-left: .6rem; }
+.tree code { font-size: .86em; }
+fieldset { border: 0; padding: 0; margin: 0 0 1.5rem; }
+legend { padding: 0; margin-bottom: .6rem; }
+.seg { display: grid; grid-template-columns: repeat(6, 1fr); }
+.seg label { position: relative; text-align: center; cursor: pointer; user-select: none; }
+.seg input { position: absolute; opacity: 0; pointer-events: none; }
+small { display: block; margin-top: .55rem; }
+button.primary { width: 100%; cursor: pointer; font: inherit; }
+.note { margin-top: 1rem; }
+footer { margin-top: 1.25rem; }
+/* C · Document: no card, serif headline, hairlines, deep green. Reads like a bank or a contract. */
+:root { --bg:#fbfaf7; --text:#1d1f1c; --muted:#6f716b; --line:#dedbd2; --accent:#1f4d3a; }
+body { background: var(--bg); color: var(--text); font: 15px/1.6 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif; }
+main { max-width: 32rem; }
+.brand { font-size: .78rem; font-weight: 600; text-transform: uppercase; letter-spacing: .14em; color: var(--muted); margin-bottom: 2.5rem; }
+.brand .logo { width: 16px; height: 16px; color: var(--accent); }
+.card { border-top: 2px solid var(--text); padding-top: 1.75rem; }
+h1 { font: 400 2rem/1.15 "Iowan Old Style", "Charter", "Source Serif Pro", Georgia, serif; letter-spacing: -.01em; margin-bottom: .75rem; }
+.lead { color: var(--muted); margin-bottom: 2rem; }
+.vault { border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); padding: .8rem 0; font-size: .9rem; margin: 0; }
+.vault dt { color: var(--muted); }
+.path { font: .82rem/1.5 ui-monospace, "SF Mono", Menlo, monospace; color: var(--muted); }
+.tree-box { border-bottom: 1px solid var(--line); padding: .8rem 0; margin-bottom: 2rem; }
+.tree { font-size: .9rem; columns: 2; column-gap: 2rem; }
+.tree > li { break-inside: avoid; }
+.tree .folder > span { font-weight: 600; }
+.tree code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: .8rem; }
+.tree em { display: none; }
+.count { margin-top: .5rem; color: var(--muted); font-size: .8rem; }
+legend { font-size: .78rem; font-weight: 600; text-transform: uppercase; letter-spacing: .1em; color: var(--muted); }
+.seg { border: 1px solid var(--line); }
+.seg label { padding: .55rem 0; font-size: .88rem; border-left: 1px solid var(--line); color: var(--muted); }
+.seg label:first-child { border-left: 0; }
+.seg label:hover { color: var(--text); }
+.seg label:has(input:checked) { background: var(--accent); color: #fff; }
+small { color: var(--muted); font-size: .8rem; }
+button.primary { background: var(--accent); color: #fff; border: 0; padding: .9rem 1rem; font-weight: 600; letter-spacing: .01em; }
+button.primary:hover { background: #163a2b; }
+.note { color: var(--muted); font-size: .8rem; }
+.note code { font: .78rem ui-monospace, Menlo, monospace; }
+footer { color: var(--muted); font-size: .76rem; border-top: 1px solid var(--line); padding-top: 1rem; margin-top: 2rem; }
+</style></head><body>
+<main>
+  <header class="brand">
+    <svg class="logo" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="10" width="16" height="11" rx="2.5"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/><circle cx="12" cy="15.5" r="1.4" class="dot"/></svg>
+    <span>agentpass</span>
+  </header>
+  <form class="card" onsubmit="return false">
+    <h1>Unlock vault</h1>
+    <p class="lead">An agent asked to use the secrets in this vault. Choose how long it stays unlocked, then confirm with your passkey.</p>
+    <dl class="vault">
+      <dt>Vault</dt><dd><strong>shop-backend</strong></dd>
+      <dt>File</dt><dd class="path">~/code/shop/secrets.agentpass.toml</dd>
+    </dl>
+    <div class="tree-box">
+      <ul class="tree">
+        <li class="folder"><span>production</span>
+          <ul>
+            <li class="folder"><span>aws</span>
+              <ul><li><code>ACCESS_KEY_ID</code></li><li><code>SECRET_ACCESS_KEY</code></li></ul>
+            </li>
+            <li><code>DB_PASSWORD</code></li>
+            <li><code>STRIPE_KEY</code><em>Live key</em></li>
+          </ul>
+        </li>
+        <li class="folder"><span>testing</span>
+          <ul><li><code>DB_PASSWORD</code></li><li><code>STRIPE_KEY</code></li></ul>
+        </li>
+        <li><code>GITHUB_TOKEN</code><em>PAT for CI</em></li>
+        <li><code>NPM_TOKEN</code><em>npm publish</em></li>
+        <li><code>OPENAI_API_KEY</code></li>
+      </ul>
+      <p class="count">10 secrets in 3 folders</p>
+    </div>
+    <fieldset>
+      <legend>Keep unlocked for</legend>
+      <div class="seg" role="radiogroup">
+        <label><input type="radio" name="d">15 min</label>
+        <label><input type="radio" name="d">1 h</label>
+        <label><input type="radio" name="d" checked>8 h</label>
+        <label><input type="radio" name="d">24 h</label>
+        <label><input type="radio" name="d">48 h</label>
+        <label><input type="radio" name="d">72 h</label>
+      </div>
+      <small>Your agent suggested 8 hours.</small>
+    </fieldset>
+    <button class="primary" type="submit">Unlock with passkey</button>
+    <p class="note">While unlocked, programs running as your user can read these secrets through agentpass. It locks on its own when the time is up; run <code>agentpass lock</code> to lock earlier.</p>
+  </form>
+  <footer>Served by your local agentpass daemon. Secrets never leave this machine.</footer>
+</main>
+</body></html>

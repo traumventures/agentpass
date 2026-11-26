@@ -5,12 +5,13 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="referrer" content="no-referrer" />
     <title>agentpass</title>
-    <link rel="stylesheet" href="/style.css" integrity="sha384-hbGXbGJDIRLZp9WaP+PNyLWl8Ln0HqqqnfKNuE/G00IIfm4rn+76LUCl5mjWKQqa"/>
+    <link rel="stylesheet" href="/style.css" integrity="sha384-aJmAalb/JqGqxcpFyBK91tSm3P0TD2EMS22bT2uEVDrvWug73HKDiippql1A7pll"/>
     <link rel="icon" href="/favicon.svg" integrity="sha384-Kiri5LjZFSFvMonMe8BzDDBjzOzeQyoFieLjcsKSV9/QKPbWCt/p+Nz78pqiKn2h"/>
     
     
 <script type="module">
 import init, * as bindings from '/agentpass-web.js';
+
 const wasm = await init({ module_or_path: '/agentpass-web_bg.wasm' });
 
 
@@ -20,6 +21,6 @@ window.wasmBindings = bindings;
 dispatchEvent(new CustomEvent("TrunkApplicationStarted", {detail: {wasm}}));
 
 </script>
-  <link rel="modulepreload" href="/agentpass-web.js" crossorigin="anonymous" integrity="sha384-zG6SupflTkpGs4tRu72tE7d81JpuhvtKQOn5RfiFPPAXAVcYWTMIIhzJGU12jpwL"><link rel="modulepreload" href="/snippets/agentpass-web-3a82d68efa5e98b2/js/webauthn.js" crossorigin="anonymous" integrity="sha384-/hLkwroNV7UpL34TsXL5lYNbMB1OYTiw1Ycf5YOVh4fJVkdEXn5YB+O5nkSg0jK7"><link rel="preload" href="/agentpass-web_bg.wasm" crossorigin="anonymous" integrity="sha384-rf2mUFupFLJ45EID587QIIjGn61tV46h4lGGGiBU84z6GX+Pi+8Nz/FKS9PVB+tP" as="fetch" type="application/wasm"></head>
+  <link rel="modulepreload" href="/agentpass-web.js" crossorigin="anonymous" integrity="sha384-H2kOW0JPO2UOzNSB0kGxSvjkq1w8LATUSGkKHKvlNRlw2W7rE7o3mL9mamw1Ayol"><link rel="modulepreload" href="/snippets/agentpass-web-28a9182dd0f63ea0/js/webauthn.js" crossorigin="anonymous" integrity="sha384-/hLkwroNV7UpL34TsXL5lYNbMB1OYTiw1Ycf5YOVh4fJVkdEXn5YB+O5nkSg0jK7"><link rel="preload" href="/agentpass-web_bg.wasm" crossorigin="anonymous" integrity="sha384-7OTBL45pbXlP9noAJAoG5uO1ROfz3n3Gcvi3kEI6WaRAT1B1Ulr4/yFKcdxgpy8I" as="fetch" type="application/wasm"></head>
   <body></body>
 </html>

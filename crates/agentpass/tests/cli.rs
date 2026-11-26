@@ -21,7 +21,7 @@ fn full_cycle_through_the_real_daemon() {
     assert_eq!(code(&sb.run(&["get", "DB_PASSWORD"], None)), 3);
     assert_eq!(code(&sb.run(&["status"], None)), 3);
 
-    sb.unlock(Some(3600));
+    sb.unlock(3600);
     let out = sb.run(&["get", "DB_PASSWORD"], None);
     assert_eq!(
         out.stdout,
@@ -59,7 +59,7 @@ fn wrong_prf_is_rejected_and_link_is_single_use() {
             "kind": "unlocked",
             "credential_id": common::CRED,
             "prf_output": agentpass::crypto::b64url(prf),
-            "duration_secs": 60,
+            "duration_secs": 900,
         })
         .to_string()
     };
@@ -72,14 +72,34 @@ fn wrong_prf_is_rejected_and_link_is_single_use() {
 }
 
 #[test]
-fn timed_unlock_expires() {
+fn unlock_only_accepts_the_offered_durations() {
     let mut sb = Sandbox::new();
     sb.start_daemon();
     sb.put("K", b"v", None);
-    sb.unlock(Some(1));
-    assert_eq!(sb.run(&["get", "K"], None).stdout, b"v");
-    std::thread::sleep(std::time::Duration::from_millis(1600));
-    assert_eq!(code(&sb.run(&["get", "K"], None)), 3);
+    let out = sb.run(&["unlock", "--suggest", "forever"], None);
+    assert_eq!(code(&out), 2);
+    let out = sb.run(&["unlock"], None);
+    let url = String::from_utf8(out.stdout).unwrap();
+    for secs in [
+        serde_json::json!(null),
+        serde_json::json!(60),
+        serde_json::json!(30 * 86400),
+    ] {
+        let body = serde_json::json!({
+            "kind": "unlocked",
+            "credential_id": common::CRED,
+            "prf_output": agentpass::crypto::b64url(&common::PRF),
+            "duration_secs": secs,
+        });
+        let (status, _) = common::http_complete(&url, &body.to_string());
+        // 422: rejected while parsing (null); 400: rejected by the daemon.
+        assert!(status == 400 || status == 422, "{secs}: {status}");
+    }
+    sb.unlock(900);
+    let out = sb.run(&["status", "--json"], None);
+    let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let left = status["expires_in_secs"].as_u64().unwrap();
+    assert!((890..=900).contains(&left), "{left}");
 }
 
 #[test]
@@ -88,7 +108,7 @@ fn large_values_roundtrip() {
     sb.start_daemon();
     let big: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
     sb.put("BIG", &big, None);
-    sb.unlock(Some(60));
+    sb.unlock(900);
     assert_eq!(sb.run(&["get", "BIG"], None).stdout, big);
 }
 
@@ -106,7 +126,7 @@ fn get_refuses_terminals_and_run_validates_names() {
 fn sigterm_locks_and_stops_the_daemon() {
     let mut sb = Sandbox::new();
     let pid = sb.start_daemon();
-    sb.unlock(None);
+    sb.unlock(3600);
     // SAFETY: plain kill(2).
     unsafe { libc::kill(pid as i32, libc::SIGTERM) };
     let status = sb.daemon.as_mut().unwrap().wait().unwrap();
@@ -149,7 +169,7 @@ fn folder_secrets_work_with_get_and_run() {
     sb.put("production/DB_PASSWORD", b"prod-pw", None);
     sb.put("testing/DB_PASSWORD", b"test-pw", None);
     assert_eq!(code(&sb.run(&["request", "bad//name"], None)), 2);
-    sb.unlock(Some(60));
+    sb.unlock(900);
     assert_eq!(
         sb.run(&["get", "testing/DB_PASSWORD"], None).stdout,
         b"test-pw"
@@ -296,11 +316,18 @@ fn skill_is_printed_and_installed() {
 }
 
 #[test]
-fn there_is_no_cli_command_to_write_secrets() {
+fn values_are_never_taken_from_the_command_line() {
     let sb = Sandbox::new();
-    for cmd in ["set", "rm", "add", "put"] {
-        let out = sb.run(&[cmd, "K"], Some(b"v"));
-        assert_eq!(code(&out), 2, "`{cmd}` must not exist");
+    // Values come from stdin or the generator, never from argv (shell
+    // history, process list); there is no remove command either.
+    for args in [
+        &["set", "K", "v"][..],
+        &["rm", "K"],
+        &["add", "K"],
+        &["put", "K"],
+    ] {
+        let out = sb.run(args, Some(b"v"));
+        assert_eq!(code(&out), 2, "`{}` must be rejected", args.join(" "));
     }
 }
 
@@ -357,7 +384,7 @@ fn request_lets_the_user_rename_and_reports_the_final_name() {
     assert_eq!(out.stdout, b"production/STRIPE_SECRET\n");
     let toml = std::fs::read_to_string(sb.vault()).unwrap();
     assert!(toml.contains("description = \"live key\"") && !toml.contains("sk_live_123"));
-    sb.unlock(Some(60));
+    sb.unlock(900);
     assert_eq!(
         sb.run(&["get", "production/STRIPE_SECRET"], None).stdout,
         b"sk_live_123"
@@ -425,7 +452,7 @@ fn editor_needs_the_passkey_then_applies_changes_atomically() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    sb.unlock(Some(60));
+    sb.unlock(900);
     assert_eq!(sb.run(&["get", "production/A"], None).stdout, b"a");
     assert_eq!(sb.run(&["get", "production/C"], None).stdout, b"c");
     assert_eq!(code(&sb.run(&["get", "B"], None)), 4);
@@ -460,4 +487,87 @@ fn browser_steps_return_at_once_and_wait_reports_the_result() {
     let out = sb.run(&["wait", &flow], None);
     assert!(out.status.success());
     assert_eq!(out.stdout, b"prod/API_KEY\n");
+}
+
+#[test]
+fn agents_add_secrets_while_locked_without_seeing_them() {
+    let mut sb = Sandbox::new();
+    sb.start_daemon();
+
+    // generate: random value, never printed, stored while locked.
+    let out = sb.run(
+        &[
+            "generate",
+            "prod/DB_PASSWORD",
+            "-d",
+            "app user",
+            "--length",
+            "24",
+        ],
+        None,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.is_empty());
+    assert_eq!(code(&sb.run(&["status"], None)), 3, "must stay locked");
+    // Existing names are only replaced with --force.
+    assert_eq!(code(&sb.run(&["generate", "prod/DB_PASSWORD"], None)), 2);
+
+    // set: value from stdin, one trailing newline dropped.
+    let out = sb.run(&["set", "CI_TOKEN", "-d", "ci"], Some(b"tok-123\n"));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("tok-123"));
+    assert_eq!(code(&sb.run(&["set", "CI_TOKEN"], Some(b"other"))), 2);
+    assert!(sb
+        .run(&["set", "CI_TOKEN", "--force"], Some(b"tok-456\n"))
+        .status
+        .success());
+    assert_eq!(code(&sb.run(&["set", "EMPTY"], Some(b"\n"))), 2);
+
+    // generate -- COMMAND: the command sees the value; a failing command
+    // leaves the vault as it was.
+    let out = sb.run(
+        &[
+            "generate",
+            "API_KEY",
+            "--charset",
+            "hex",
+            "-l",
+            "16",
+            "--",
+            "sh",
+            "-c",
+            "test ${#API_KEY} = 16 && case $API_KEY in *[!0-9a-f]*) exit 1;; esac",
+        ],
+        None,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = sb.run(&["generate", "NOPE", "--", "sh", "-c", "exit 7"], None);
+    assert_eq!(code(&out), 7);
+    let out = sb.run(&["generate", "CI_TOKEN", "--force", "--", "false"], None);
+    assert_eq!(code(&out), 1);
+
+    let toml = std::fs::read_to_string(sb.vault()).unwrap();
+    assert!(!toml.contains("tok-456") && !toml.contains("NOPE"));
+
+    sb.unlock(900);
+    let pw = sb.run(&["get", "prod/DB_PASSWORD"], None).stdout;
+    assert_eq!(pw.len(), 24);
+    assert!(pw.iter().all(u8::is_ascii_alphanumeric));
+    assert_eq!(sb.run(&["get", "CI_TOKEN"], None).stdout, b"tok-456");
+    assert_eq!(sb.run(&["get", "API_KEY"], None).stdout.len(), 16);
+    let list = sb.run(&["list", "--json"], None);
+    let list: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 3);
 }

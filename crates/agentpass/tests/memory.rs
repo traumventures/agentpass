@@ -15,7 +15,7 @@ use common::Sandbox;
 fn same_user_cannot_read_daemon_memory_or_ptrace_it() {
     let mut sb = Sandbox::new();
     let pid = sb.start_daemon();
-    sb.unlock(None);
+    sb.unlock(3600);
 
     let err = std::fs::File::open(format!("/proc/{pid}/mem")).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
@@ -43,7 +43,7 @@ fn core_dumps_are_disabled() {
     let fields: Vec<&str> = core.split_whitespace().collect();
     assert_eq!(&fields[4..6], &["0", "0"], "{core}");
 
-    sb.unlock(None);
+    sb.unlock(3600);
     // Crash it: no core file may appear in its working directory.
     unsafe { libc::kill(pid as i32, libc::SIGABRT) };
     let status = sb.daemon.as_mut().unwrap().wait().unwrap();
@@ -130,7 +130,7 @@ fn key_lives_only_in_locked_nodump_memory_and_is_wiped_on_lock() {
     sb.put("CANARY", secret, None);
 
     assert!(scan(pid, &sb.key).is_empty(), "key in memory before unlock");
-    sb.unlock(None);
+    sb.unlock(3600);
 
     let hits = scan(pid, &sb.key);
     assert_eq!(

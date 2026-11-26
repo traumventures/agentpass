@@ -13,7 +13,7 @@ mod webauthn;
 use agentpass_protocol::{FlowCompletion, FlowInfo, RegisterInfo, UnlockInfo, VaultSummary};
 use yew::prelude::*;
 
-use duration::{DurationChoice, DurationPicker};
+use duration::DurationPicker;
 
 #[derive(Clone, PartialEq)]
 enum Phase {
@@ -255,35 +255,26 @@ struct UnlockProps {
 
 #[function_component(Unlock)]
 fn unlock(props: &UnlockProps) -> Html {
-    let choice = use_state(|| DurationChoice::from_suggestion(props.info.suggested_duration_secs));
+    let choice = use_state(|| duration::initial(props.info.suggested_duration_secs));
     let busy = use_state(|| false);
     let error = use_state(|| None::<String>);
-    let max = props.info.max_duration_secs;
 
     let onchange = {
         let choice = choice.clone();
-        Callback::from(move |c: DurationChoice| choice.set(c))
+        Callback::from(move |c: u64| choice.set(c))
     };
 
-    let valid = choice.seconds(max);
     let onsubmit = {
         let (busy, error) = (busy.clone(), error.clone());
         let info = props.info.clone();
         let token = props.token.clone();
         let on_done = props.on_done.clone();
-        let valid = valid.clone();
+        let duration_secs = *choice;
         Callback::from(move |e: SubmitEvent| {
             e.prevent_default();
             if *busy {
                 return;
             }
-            let duration_secs = match &valid {
-                Ok(d) => *d,
-                Err(msg) => {
-                    error.set(Some(msg.clone()));
-                    return;
-                }
-            };
             busy.set(true);
             error.set(None);
             let (busy, error) = (busy.clone(), error.clone());
@@ -311,11 +302,10 @@ fn unlock(props: &UnlockProps) -> Html {
         })
     };
 
-    let suggestion = match props.info.suggested_duration_secs {
-        Some(0) => Some("Your agent suggested: until locked".to_owned()),
-        Some(s) => Some(format!("Your agent suggested: {}", duration::describe(s))),
-        None => None,
-    };
+    let suggestion = props
+        .info
+        .suggested_duration_secs
+        .map(|s| format!("Your agent suggested: {}", duration::describe(s)));
 
     html! {
         <form {onsubmit}>
@@ -324,17 +314,17 @@ fn unlock(props: &UnlockProps) -> Html {
             <VaultCard vault={props.info.vault.clone()} />
             <fieldset>
                 <legend>{ "Keep unlocked for" }</legend>
-                <DurationPicker value={(*choice).clone()} {onchange} {max} />
+                <DurationPicker value={*choice} {onchange} />
                 if let Some(s) = suggestion { <small class="muted">{ s }</small> }
             </fieldset>
             if let Some(e) = &*error { <p class="error" role="alert">{ e }</p> }
-            <button type="submit" class="primary" disabled={*busy || valid.is_err()}>
+            <button type="submit" class="primary" disabled={*busy}>
                 { if *busy { "Waiting for passkey…" } else { "Unlock with passkey" } }
             </button>
             <p class="hint muted">
                 { "While unlocked, programs running as your user can read these secrets through agentpass. Run " }
                 <code>{ "agentpass lock" }</code>
-                { " to lock early. Sleep, logout and reboot always lock." }
+                { " to lock early. It locks on its own when the time is up; sleep, logout and reboot lock it too." }
             </p>
         </form>
     }
