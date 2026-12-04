@@ -28,6 +28,8 @@ use agentpass_protocol as proto;
 
 pub const DEFAULT_PORT: u16 = 47117;
 const FLOW_TTL: Duration = Duration::from_secs(60 * 60);
+/// Pending links per vault file and kind.
+const MAX_OPEN_FLOWS: usize = 16;
 const FLOW_MAX_ATTEMPTS: u32 = 5;
 const RESULT_TTL: Duration = Duration::from_secs(3600);
 const DEFAULT_IDLE_EXIT: Duration = Duration::from_secs(30 * 60);
@@ -257,24 +259,28 @@ impl Daemon {
             kind,
         };
         let mut st = self.lock_state();
-        // Only one pending flow per vault file and kind.
+        // Several links stay valid side by side (the user may open them in
+        // any order or go back to an older tab); only the oldest beyond a
+        // cap per vault file and kind are dropped.
         let same = |f: &Flow| {
             f.vault_path == flow.vault_path
                 && std::mem::discriminant(&f.kind) == std::mem::discriminant(&flow.kind)
         };
-        let superseded: Vec<String> = st
+        let mut open: Vec<(Instant, String)> = st
             .flows
             .iter()
             .filter(|(_, f)| same(f))
-            .map(|(t, _)| t.clone())
+            .map(|(t, f)| (f.created, t.clone()))
             .collect();
-        for t in superseded {
+        open.sort();
+        let excess = (open.len() + 1).saturating_sub(MAX_OPEN_FLOWS);
+        for (_, t) in open.into_iter().take(excess) {
             if let Some(old) = st.flows.remove(&t) {
                 st.results.insert(
                     old.id,
                     (
                         FlowState::Failed {
-                            message: "superseded by a newer request".into(),
+                            message: "too many open links; this oldest one was dropped".into(),
                         },
                         Instant::now(),
                     ),
@@ -713,6 +719,32 @@ impl Daemon {
         match result {
             Ok(Step::Finished(message, detail)) => {
                 if let Some(f) = st.flows.remove(token) {
+                    // Other unlock links for this vault are answered too, so
+                    // an agent waiting on any of them continues.
+                    if let FlowKind::Unlock { vault_id, .. } = &f.kind {
+                        let siblings: Vec<String> = st
+                            .flows
+                            .iter()
+                            .filter(|(_, o)| {
+                                matches!(&o.kind, FlowKind::Unlock { vault_id: v, .. } if v == vault_id)
+                            })
+                            .map(|(t, _)| t.clone())
+                            .collect();
+                        for t in siblings {
+                            if let Some(o) = st.flows.remove(&t) {
+                                st.results.insert(
+                                    o.id,
+                                    (
+                                        FlowState::Done {
+                                            message: message.clone(),
+                                            detail: None,
+                                        },
+                                        Instant::now(),
+                                    ),
+                                );
+                            }
+                        }
+                    }
                     st.results.insert(
                         f.id,
                         (

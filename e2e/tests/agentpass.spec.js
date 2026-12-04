@@ -276,3 +276,50 @@ test("secrets editor: passkey, add, rename folder, delete, save", async ({ page 
     await ap.cleanup();
   }
 });
+
+test("several links stay valid, also after going back in the same tab", async ({ page }) => {
+  const ap = await sandbox();
+  try {
+    await virtualAuthenticator(page);
+    await setupVault(page, ap);
+
+    // Two requests and two unlocks open at the same time, all in one tab.
+    const first = ap.start(["request", "FIRST", "--wait", "--timeout", "60s"]);
+    const second = ap.start(["request", "SECOND", "--wait", "--timeout", "60s"]);
+    await page.goto(await first.url);
+    await expect(page.getByLabel("Name", { exact: true })).toHaveValue("FIRST");
+    await page.goto(await second.url);
+    await expect(page.getByLabel("Name", { exact: true })).toHaveValue("SECOND");
+
+    // Back to the first link: still valid and still the first request.
+    await page.goBack();
+    await expect(page.getByLabel("Name", { exact: true })).toHaveValue("FIRST");
+    await page.getByLabel("Value").fill("one");
+    await page.getByRole("button", { name: "Save secret" }).click();
+    await expect(page.getByRole("heading", { name: "All set" })).toBeVisible();
+    let r = await first.done;
+    expect(r.code, r.stderr).toBe(0);
+
+    await page.goForward();
+    await expect(page.getByLabel("Name", { exact: true })).toHaveValue("SECOND");
+    await page.getByLabel("Value").fill("two");
+    await page.getByRole("button", { name: "Save secret" }).click();
+    await expect(page.getByRole("heading", { name: "All set" })).toBeVisible();
+    r = await second.done;
+    expect(r.code, r.stderr).toBe(0);
+
+    // Unlocking through the older of two links answers both.
+    const u1 = await ap.run(["unlock"]);
+    const u2 = await ap.run(["unlock"]);
+    const id2 = u2.stderr.match(/flow: (\S+)/)[1];
+    await page.goto(u1.stdout.trim());
+    await page.getByRole("button", { name: "Unlock with passkey" }).click();
+    await expect(page.getByRole("heading", { name: "All set" })).toBeVisible();
+    r = await ap.run(["wait", id2, "--timeout", "5s"]);
+    expect(r.code, r.stderr).toBe(0);
+    r = await ap.run(["get", "SECOND"]);
+    expect(r.stdout).toBe("two");
+  } finally {
+    await ap.cleanup();
+  }
+});

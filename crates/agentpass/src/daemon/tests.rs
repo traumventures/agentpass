@@ -283,7 +283,7 @@ fn setup_refuses_existing_file_and_wrong_flow_kinds() {
 }
 
 #[test]
-fn new_unlock_request_supersedes_old_link() {
+fn several_links_stay_valid_and_one_unlock_answers_all() {
     let dir = tempfile::tempdir().unwrap();
     let d = daemon();
     let path = setup_vault(&d, dir.path(), &[1u8; 32]);
@@ -295,6 +295,42 @@ fn new_unlock_request_supersedes_old_link() {
     let (_, t1) = token_of(&r1);
     let (r2, _) = d.handle(req()).unwrap();
     let (_, t2) = token_of(&r2);
-    assert!(d.flow_info(&t1).is_err());
+    assert!(d.flow_info(&t1).is_ok());
     assert!(d.flow_info(&t2).is_ok());
+    let request = |key: &str| Request::RequestSecret {
+        vault_path: path.clone(),
+        key: key.into(),
+        description: None,
+        reason: None,
+    };
+    let (r3, _) = d.handle(request("A")).unwrap();
+    let (r4, _) = d.handle(request("B")).unwrap();
+    assert!(d.flow_info(&token_of(&r3).1).is_ok());
+    assert!(d.flow_info(&token_of(&r4).1).is_ok());
+
+    // Unlocking through the older link also answers the newer one.
+    d.complete_flow(
+        &t1,
+        FlowCompletion::Unlocked {
+            credential_id: CRED.into(),
+            prf_output: crypto::b64url(&[1u8; 32]),
+            duration_secs: 900,
+        },
+    )
+    .unwrap();
+    let (flow2, _) = token_of(&r2);
+    let (resp, _) = d.handle(Request::FlowStatus { flow_id: flow2 }).unwrap();
+    assert!(matches!(
+        resp,
+        Response::FlowState {
+            state: FlowState::Done { .. }
+        }
+    ));
+
+    // Beyond the cap, the oldest links are dropped.
+    let tokens: Vec<String> = (0..MAX_OPEN_FLOWS + 1)
+        .map(|_| token_of(&d.handle(req()).unwrap().0).1)
+        .collect();
+    assert!(d.flow_info(&tokens[0]).is_err());
+    assert!(d.flow_info(&tokens[1]).is_ok());
 }

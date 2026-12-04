@@ -24,26 +24,25 @@ enum Phase {
 }
 
 /// The flow token: from the URL fragment (then removed from the address
-/// bar and kept in this tab's sessionStorage), or from sessionStorage after
-/// a reload.
+/// bar), or from this history entry's state after a reload or when the user
+/// goes back or forward. The state belongs to one history entry, so several
+/// links opened one after another in the same tab each keep their own token.
 fn take_token() -> Option<String> {
     let window = web_sys::window()?;
     let path = window.location().pathname().unwrap_or_default();
-    let storage = window.session_storage().ok().flatten();
-    let key = format!("agentpass-token:{path}");
+    let history = window.history().ok();
     let hash = window.location().hash().ok().unwrap_or_default();
     let fresh = hash.trim_start_matches('#').to_owned();
     if !fresh.is_empty() {
-        if let Some(st) = &storage {
-            let _ = st.set_item(&key, &fresh);
-        }
-        if let Ok(history) = window.history() {
-            let _ = history.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&path));
+        if let Some(h) = &history {
+            let _ =
+                h.replace_state_with_url(&wasm_bindgen::JsValue::from_str(&fresh), "", Some(&path));
         }
         return Some(fresh);
     }
-    storage
-        .and_then(|st| st.get_item(&key).ok().flatten())
+    history
+        .and_then(|h| h.state().ok())
+        .and_then(|s| s.as_string())
         .filter(|t| !t.is_empty())
 }
 
@@ -331,7 +330,8 @@ fn unlock(props: &UnlockProps) -> Html {
 }
 
 fn main() {
-    // A new link in the same tab only changes the fragment: start over.
+    // A new link in the same tab only changes the fragment, and going back
+    // or forward between such entries stays in this document: start over.
     if let Some(window) = web_sys::window() {
         let reload = wasm_bindgen::closure::Closure::<dyn Fn()>::new(|| {
             if let Some(w) = web_sys::window() {
@@ -339,6 +339,7 @@ fn main() {
             }
         });
         window.set_onhashchange(Some(wasm_bindgen::JsCast::unchecked_ref(reload.as_ref())));
+        window.set_onpopstate(Some(wasm_bindgen::JsCast::unchecked_ref(reload.as_ref())));
         reload.forget();
     }
     yew::Renderer::<App>::new().render();
