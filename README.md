@@ -12,7 +12,7 @@
 </div>
 
 - **Vault in git:** `secrets.agentpass.toml`, names readable, values encrypted.
-- **Passkey unlock:** you pick how long (15 min, 1, 8, 24, 48 or 72 hours); it always locks again on its own. Sleep, logout and reboot lock it too.
+- **Passkey unlock:** 24 hours by default, or 15 min, 1, 8, 48 or 72 hours; it always locks again on its own, there is no open-ended unlock. Sleep, logout and reboot lock it too.
 - **Plaintext only in RAM:** agents get values through a pipe or a child's env, never via files.
 - **Values never pass through the agent:** you type them in the browser, or the agent generates them or pipes them in from another command, while the vault stays locked.
 
@@ -46,7 +46,7 @@ Set up agentpass (https://github.com/traumventures/agentpass) for me and show me
    then run `agentpass wait <flow id>` while I register a passkey in my browser.
 4. Run `agentpass request demo/HELLO -d "Demo secret" --reason "agentpass tour"`,
    give me the link, then `agentpass wait <flow id>`. I'll type a value there. Never ask me to paste a secret into the chat.
-5. Run `agentpass unlock --suggest 15m`, give me the link, then `agentpass wait <flow id>`.
+5. Run `agentpass unlock`, give me the link, then `agentpass wait <flow id>`.
 6. Prove you can use the secret without seeing it:
    agentpass run -e HELLO=demo/HELLO -- sh -c 'echo "HELLO has ${#HELLO} characters"'
 7. Run `agentpass edit` and give me the link so I can see the editor, then `agentpass lock`.
@@ -68,8 +68,10 @@ Set up agentpass (https://github.com/traumventures/agentpass) for me and show me
 | `generate KEY [-d DESC] [-l LEN] [--charset C] [-- cmd]` | Store a random value without unlocking; optionally hand it to `cmd` as env var (kept only if `cmd` succeeds) |
 | `cmd \| set KEY [-d DESC]` | Store a value from stdin without unlocking |
 | `edit` | Passkey-protected editor: add, change, rename, delete secrets and folders |
+| `mv FROM TO` | Rename or move a secret or folder (`prod/`); needs an unlocked vault, never overwrites |
+| `rm [-r] KEY…` | Delete secrets, or folders with `-r`; works while locked |
 | `list [--json]` | Names and descriptions (works while locked) |
-| `unlock [--suggest 15m\|1h\|8h\|24h\|48h\|72h]` · `wait` | Print an unlock link · block until unlocked |
+| `unlock` · `wait` | Print an unlock link (24 h preselected) · block until unlocked |
 | `wait FLOW_ID` | Block until a browser step (setup, request, edit) is done; prints its result |
 | `get KEY` | Value to stdout, for piping (refuses a terminal unless `--reveal`) |
 | `run -e KEY -e NAME=KEY -- cmd` | Run `cmd` with secrets as env vars |

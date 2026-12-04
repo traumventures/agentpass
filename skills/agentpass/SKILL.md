@@ -26,7 +26,7 @@ agentpass list                      # names (with folders) + descriptions; works
 agentpass status                    # exit 0 = unlocked, 3 = locked
 ```
 
-If the vault is locked (any command exits with code **3**), follow the browser-step pattern below with `agentpass unlock --suggest 1h` (suggest `15m`, `1h`, `8h`, `24h`, `48h` or `72h` to fit the task; the user decides, and the vault always locks again on its own).
+If the vault is locked (any command exits with code **3**), follow the browser-step pattern below with `agentpass unlock`. The page preselects 24 hours; the user can pick another duration (15 min to 72 hours), and the vault always locks again on its own.
 
 Then use the secret:
 
@@ -63,13 +63,25 @@ agentpass request production/STRIPE_KEY -d "Stripe live secret key" --reason "de
 
 Use the browser-step pattern above. On the page the user sees the vault's tree with your suggestion, can change the folder, name and description, and type the value. Then `agentpass wait <ID>` blocks until they save (exit 0) or decline (exit 1) and prints the **final name**. Use that name, it may differ from your suggestion. Pick folders that match the existing tree (`agentpass list`), e.g. `production/` vs `testing/`.
 
-For bigger changes (renaming, deleting, reorganising folders), suggest `agentpass edit`: it opens the user's passkey-protected editor.
+## Renaming, moving and deleting
+
+Do these yourself when the task calls for it; no browser step, values never pass through you:
+
+```sh
+agentpass mv STRIPE_KEY production/STRIPE_KEY      # rename or move one secret
+agentpass mv production/DB_PASSWORD staging/       # into a folder, keeps the name
+agentpass mv old-prod/ production/                 # move or rename a whole folder
+agentpass rm testing/OLD_TOKEN                     # delete secrets
+agentpass rm -r legacy/                            # delete a folder with everything in it
+```
+
+`mv` needs an unlocked vault (values are re-encrypted under their new names; exit 3 = unlock first) and never overwrites an existing name. `rm` works while locked and cannot be undone except through git, so delete only what the task asks for. Check names with `agentpass list` first.
 
 ## Browser steps: start, show the link, then wait
 
 `unlock`, `setup`, `request`, `edit` and `passkey add` need the user in the browser. They print a link on stdout and `flow: <ID>` on stderr, then return at once. Always do exactly these three steps, in this order:
 
-1. **Start:** run the command on its own, e.g. `agentpass unlock --suggest 1h`. Never chain `wait` onto it (`… && agentpass wait`, `;`, pipes, background jobs).
+1. **Start:** run the command on its own, e.g. `agentpass unlock`. Never chain `wait` onto it (`… && agentpass wait`, `;`, pipes, background jobs).
 2. **Show:** send the user a message with the full `http://localhost:…#…` link (and what to do there) **before** running anything else. The user cannot see command output that you don't relay, and a blocked command can't show them anything.
 3. **Wait:** run `agentpass wait <ID>` as a separate command. It blocks until the user is done and prints the result (for `request`: the final secret name). Exit 5 = timed out: ask the user, then wait again or start a new link.
 

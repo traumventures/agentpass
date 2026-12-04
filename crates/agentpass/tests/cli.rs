@@ -103,6 +103,50 @@ fn unlock_only_accepts_the_offered_durations() {
 }
 
 #[test]
+fn mv_and_rm_without_the_browser() {
+    let mut sb = Sandbox::new();
+    sb.start_daemon();
+    for (k, v) in [
+        ("A", "a"),
+        ("prod/DB", "p"),
+        ("prod/aws/K", "k"),
+        ("old/X", "x"),
+    ] {
+        sb.put(k, v.as_bytes(), Some("d"));
+    }
+    let keys = |sb: &Sandbox| {
+        let v = agentpass::vault::Vault::load(&sb.vault()).unwrap();
+        v.file.secrets.keys().cloned().collect::<Vec<_>>()
+    };
+
+    // Deleting works while locked; folders need -r.
+    assert_eq!(code(&sb.run(&["rm", "old/"], None)), 2);
+    assert_eq!(code(&sb.run(&["rm", "NOPE"], None)), 4);
+    assert!(sb.run(&["rm", "-r", "old/"], None).status.success());
+
+    // Renaming re-encrypts, so it needs the vault unlocked.
+    assert_eq!(code(&sb.run(&["mv", "A", "B"], None)), 3);
+    sb.unlock(900);
+    assert!(sb.run(&["mv", "A", "prod/"], None).status.success());
+    assert!(sb.run(&["mv", "prod/", "staging/"], None).status.success());
+    assert_eq!(keys(&sb), ["staging/A", "staging/DB", "staging/aws/K"]);
+    assert_eq!(sb.run(&["get", "staging/aws/K"], None).stdout, b"k");
+    let v = agentpass::vault::Vault::load(&sb.vault()).unwrap();
+    assert_eq!(
+        v.file.secrets["staging/DB"].description.as_deref(),
+        Some("d")
+    );
+
+    // Never overwrites; a failed move changes nothing.
+    sb.put("OTHER", b"o", None);
+    let out = sb.run(&["mv", "OTHER", "staging/DB"], None);
+    assert_eq!(code(&out), 2, "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(sb.run(&["get", "staging/DB"], None).stdout, b"p");
+    assert!(sb.run(&["mv", "staging/aws/", "/"], None).status.success());
+    assert_eq!(sb.run(&["get", "K"], None).stdout, b"k");
+}
+
+#[test]
 fn large_values_roundtrip() {
     let mut sb = Sandbox::new();
     sb.start_daemon();
@@ -319,13 +363,8 @@ fn skill_is_printed_and_installed() {
 fn values_are_never_taken_from_the_command_line() {
     let sb = Sandbox::new();
     // Values come from stdin or the generator, never from argv (shell
-    // history, process list); there is no remove command either.
-    for args in [
-        &["set", "K", "v"][..],
-        &["rm", "K"],
-        &["add", "K"],
-        &["put", "K"],
-    ] {
+    // history, process list).
+    for args in [&["set", "K", "v"][..], &["add", "K"], &["put", "K"]] {
         let out = sb.run(args, Some(b"v"));
         assert_eq!(code(&out), 2, "`{}` must be rejected", args.join(" "));
     }

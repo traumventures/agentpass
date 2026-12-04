@@ -138,6 +138,26 @@ fn duration_expires_and_bounds_are_enforced() {
 }
 
 #[test]
+fn unlock_page_always_preselects_24_hours() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = daemon();
+    let path = setup_vault(&d, dir.path(), &[4u8; 32]);
+    for suggest_secs in [None, Some(900), Some(72 * 3600)] {
+        let (resp, _) = d
+            .handle(Request::Unlock {
+                vault_path: path.clone(),
+                suggest_secs,
+            })
+            .unwrap();
+        let (_, token) = token_of(&resp);
+        let proto::FlowInfo::Unlock(info) = d.flow_info(&token).unwrap() else {
+            panic!("not an unlock flow");
+        };
+        assert_eq!(info.suggested_duration_secs, Some(24 * 3600));
+    }
+}
+
+#[test]
 fn too_many_failed_attempts_burn_the_link() {
     let dir = tempfile::tempdir().unwrap();
     let d = daemon();

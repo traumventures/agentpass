@@ -39,6 +39,8 @@ macro_rules! log {
 }
 pub(crate) use log;
 
+/// Preselected unlock duration (one of [`proto::UNLOCK_DURATIONS_SECS`]).
+const DEFAULT_UNLOCK_SECS: u64 = 24 * 3600;
 struct Unlocked {
     key: PrivateKey,
     public: [u8; KEY_LEN],
@@ -350,17 +352,16 @@ impl Daemon {
                 };
                 self.start_flow(v.path, kind, "enroll")
             }
-            Request::Unlock {
-                vault_path,
-                suggest_secs,
-            } => {
+            // The page always preselects 24 hours; an agent's suggestion
+            // (older CLIs still send one) is ignored.
+            Request::Unlock { vault_path, .. } => {
                 let v = load_vault(&vault_path)?;
                 if v.file.passkeys.is_empty() {
                     return Err(Fail::invalid("this vault has no passkeys"));
                 }
                 let kind = FlowKind::Unlock {
                     vault_id: v.id().to_owned(),
-                    suggest_secs: suggest_secs.map(proto::snap_unlock_duration),
+                    suggest_secs: Some(DEFAULT_UNLOCK_SECS),
                 };
                 self.start_flow(v.path, kind, "unlock")
             }
@@ -429,6 +430,27 @@ impl Daemon {
                     .map_err(|e| Fail::internal(format!("{key}: {e}")))?;
                 drop(st);
                 Ok((Response::Secret { len: plain.len() }, Some(plain)))
+            }
+            Request::Rename {
+                vault_path,
+                renames,
+            } => {
+                let path = load_vault(&vault_path)?.path;
+                self.reap();
+                // Same order as the editor: state, then the vault file lock.
+                let st = self.lock_state();
+                let _guard = vault::lock_for_update(&path)?;
+                let mut v = load_vault(&path)?;
+                let u = st.unlocked.get(v.id()).ok_or_else(|| locked_fail(&v))?;
+                let ops = renames
+                    .into_iter()
+                    .map(|(from, to)| proto::EditOp::Rename { from, to })
+                    .collect();
+                let n = edit::apply(&mut v, &u.key, ops)?;
+                drop(st);
+                v.save()?;
+                log!("renamed {n} secret(s) in vault {}", v.name());
+                Ok((Response::Ok, None))
             }
             Request::Lock { vault_path } => {
                 let count = match vault_path {

@@ -52,6 +52,12 @@ pub enum Request {
         vault_path: PathBuf,
         key: String,
     },
+    /// Renames secrets (old, new); needs the vault unlocked because values
+    /// are re-encrypted under their new names. All or nothing.
+    Rename {
+        vault_path: PathBuf,
+        renames: Vec<(String, String)>,
+    },
     Lock {
         vault_path: Option<PathBuf>,
     },

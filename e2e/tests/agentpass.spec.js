@@ -81,10 +81,9 @@ test("setup, set, unlock with a chosen duration, get, run, lock", async ({ page 
 
     // The agent requests an unlock and blocks; the user picks 15 minutes.
     const waiter = ap.start(["wait", "--timeout", "60s"]);
-    // 2h is not offered: it rounds up to the next tier (8 hours).
+    // 24 hours is always preselected; an agent's suggestion is ignored.
     await unlockVia(page, ap, ["--suggest", "2h"], async (p) => {
-      await expect(p.getByText("Your agent suggested: 8 hours")).toBeVisible();
-      await expect(p.getByRole("radio", { checked: true })).toHaveAccessibleName(/(^|\s)8 h$/);
+      await expect(p.getByRole("radio", { checked: true })).toHaveAccessibleName(/(^|\s)24 h$/);
       await expect(p.getByText("Until locked")).toHaveCount(0);
       await p.getByText("15 min").click();
     });
@@ -133,8 +132,8 @@ test("longest unlock, backup passkey enrollment and removal", async ({ page }) =
 
     let r = await ap.run(["unlock", "--suggest", "forever"]);
     expect(r.code).toBe(2);
-    await unlockVia(page, ap, ["--suggest", "72h"], async (p) => {
-      await expect(p.getByText("Your agent suggested: 72 hours")).toBeVisible();
+    await unlockVia(page, ap, [], async (p) => {
+      await p.getByText("72 h").click();
     });
     r = await ap.run(["status", "--json"]);
     expect(JSON.parse(r.stdout).expires_in_secs).toBeGreaterThan(71 * 3600);

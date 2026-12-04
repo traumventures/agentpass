@@ -23,7 +23,7 @@ pub const EXIT_TIMEOUT: i32 = 5;
 const AFTER_HELP: &str = "\
 Typical agent workflow:
   agentpass get GITHUB_TOKEN          # exit code 3 means the vault is locked
-  agentpass unlock                    # prints a link; give it to the user
+  agentpass unlock                    # prints a link; the user unlocks for 24h
   agentpass wait                      # blocks until the user has unlocked
   agentpass get GITHUB_TOKEN | gh auth login --with-token
   agentpass run -e NPM_TOKEN -- npm publish
@@ -34,7 +34,9 @@ Adding secrets works while locked and nobody sees the value:
   agentpass generate production/DB_PASSWORD   # random value, stored encrypted
   some-cli create-token | agentpass set CI_TOKEN   # store a command's output
   agentpass request KEY                       # the user types it in the browser
-Renaming, deleting and reorganising: `agentpass edit` (the user's editor).
+Renaming, moving and deleting also need no browser:
+  agentpass mv production/DB_PASSWORD staging/   # needs an unlocked vault
+  agentpass rm -r old/                           # works while locked
 
 Never capture a secret into your own context: pipe `get` straight into the
 command that needs it, or use `run` to pass it as an environment variable.
@@ -138,6 +140,27 @@ enum Command {
         #[arg(long)]
         keep_newline: bool,
     },
+    /// Rename a secret or move it into another folder; with a folder as
+    /// SOURCE (`prod/`), moves everything in it. Needs an unlocked vault
+    /// (values are re-encrypted under their new names). Never overwrites.
+    #[command(alias = "rename")]
+    Mv {
+        /// Secret name, or a folder ending in `/`.
+        from: String,
+        /// New name, or a folder ending in `/` to keep the last part of the
+        /// name (`/` alone is the top level).
+        to: String,
+    },
+    /// Delete secrets. Works while locked.
+    #[command(alias = "remove")]
+    Rm {
+        /// Secret names, or folders ending in `/` (with --recursive).
+        #[arg(required = true)]
+        keys: Vec<String>,
+        /// Delete folders with everything in them.
+        #[arg(short, long)]
+        recursive: bool,
+    },
     /// List secret names and descriptions. Works while locked.
     #[command(alias = "ls")]
     List {
@@ -145,11 +168,11 @@ enum Command {
         json: bool,
     },
     /// Request an unlock: prints a link for the user to open; returns at once.
+    /// The page preselects 24 hours; the vault always locks again on its own.
     Unlock {
-        /// Suggest how long to stay unlocked: 15m, 1h, 8h, 24h, 48h or 72h
-        /// (other values round up to the next of these). The user decides on
-        /// the page; the vault always locks again on its own.
-        #[arg(long, value_name = "DURATION")]
+        /// Ignored: the page always preselects 24 hours. Accepted so older
+        /// instructions keep working.
+        #[arg(long, value_name = "DURATION", hide = true)]
         suggest: Option<String>,
         /// Open the link in the default browser.
         #[arg(long)]
@@ -323,6 +346,60 @@ fn store_secret(
     Ok(previous)
 }
 
+/// Keys inside folder `folder` (with or without a trailing `/`).
+fn folder_keys(v: &Vault, folder: &str) -> Vec<String> {
+    let prefix = format!("{}/", folder.trim_end_matches('/'));
+    v.file
+        .secrets
+        .keys()
+        .filter(|k| k.starts_with(&prefix))
+        .cloned()
+        .collect()
+}
+
+/// The (old, new) names for `agentpass mv FROM TO`.
+fn plan_moves(v: &Vault, from: &str, to: &str) -> Result<Vec<(String, String)>> {
+    let into_folder = |to: &str, last: &str| {
+        let folder = to.trim_end_matches('/');
+        if folder.is_empty() {
+            last.to_owned()
+        } else {
+            format!("{folder}/{last}")
+        }
+    };
+    let renames: Vec<(String, String)> =
+        if !from.ends_with('/') && v.file.secrets.contains_key(from) {
+            let target = if to.ends_with('/') {
+                into_folder(to, from.rsplit('/').next().unwrap_or(from))
+            } else {
+                to.to_owned()
+            };
+            vec![(from.to_owned(), target)]
+        } else {
+            let prefix = format!("{}/", from.trim_end_matches('/'));
+            let inside = folder_keys(v, from);
+            if inside.is_empty() {
+                return Err(exit(
+                    EXIT_NOT_FOUND,
+                    format!("no secret or folder named {from:?}"),
+                ));
+            }
+            inside
+                .into_iter()
+                .map(|k| {
+                    let target = into_folder(to, &k[prefix.len()..]);
+                    (k, target)
+                })
+                .collect()
+        };
+    for (old, new) in &renames {
+        vault::validate_key_name(new).map_err(|e| exit(EXIT_USAGE, e.to_string()))?;
+        if old == new {
+            return Err(exit(EXIT_USAGE, format!("{old} already has that name")));
+        }
+    }
+    Ok(renames)
+}
 /// Undoes [`store_secret`]: puts back the replaced entry or removes the new one.
 fn restore_secret(v: &Vault, key: &str, previous: Option<vault::SecretEntry>) -> Result<()> {
     let _guard = vault::lock_for_update(&v.path)?;
@@ -641,6 +718,58 @@ fn run(cli: Cli) -> Result<i32> {
             }
             Ok(EXIT_OK)
         }
+        Command::Mv { from, to } => {
+            let v = locate(vault_arg)?;
+            let renames = plan_moves(&v, &from, &to)?;
+            let client = Client::existing().ok_or_else(|| locked(&v))?;
+            client.request(&Request::Rename {
+                vault_path: v.path.clone(),
+                renames: renames.clone(),
+            })?;
+            for (from, to) in &renames {
+                eprintln!("Moved {from} -> {to}");
+            }
+            Ok(EXIT_OK)
+        }
+        Command::Rm { keys, recursive } => {
+            let v = locate(vault_arg)?;
+            let _guard = vault::lock_for_update(&v.path)?;
+            let mut v = Vault::load(&v.path)?;
+            let mut removed = Vec::new();
+            for arg in &keys {
+                let targets = if !arg.ends_with('/') && v.file.secrets.contains_key(arg) {
+                    vec![arg.clone()]
+                } else {
+                    let inside = folder_keys(&v, arg);
+                    if inside.is_empty() {
+                        return Err(exit(
+                            EXIT_NOT_FOUND,
+                            format!("no secret or folder named {arg:?}"),
+                        ));
+                    }
+                    if !recursive {
+                        return Err(exit(
+                            EXIT_USAGE,
+                            format!(
+                                "{arg} is a folder with {} secrets; pass -r to delete it",
+                                inside.len()
+                            ),
+                        ));
+                    }
+                    inside
+                };
+                for k in targets {
+                    if v.file.secrets.remove(&k).is_some() {
+                        removed.push(k);
+                    }
+                }
+            }
+            v.save()?;
+            for k in &removed {
+                eprintln!("Deleted {k}");
+            }
+            Ok(EXIT_OK)
+        }
         Command::List { json } => {
             let v = locate(vault_arg)?;
             if json {
@@ -668,16 +797,17 @@ fn run(cli: Cli) -> Result<i32> {
             force,
         } => {
             let v = locate(vault_arg)?;
-            let suggest_secs = match suggest.as_deref().map(str::trim) {
-                None => None,
+            // Validated for older callers, but the page always preselects 24h.
+            match suggest.as_deref().map(str::trim) {
+                None => {}
                 Some("forever" | "until-locked" | "never") => return Err(exit(
                     EXIT_USAGE,
                     "vaults always lock again on their own; suggest 15m, 1h, 8h, 24h, 48h or 72h",
                 )),
-                Some(s) => Some(agentpass_protocol::snap_unlock_duration(
-                    parse_duration(s)?.as_secs(),
-                )),
-            };
+                Some(s) => {
+                    parse_duration(s)?;
+                }
+            }
             let client = Client::connect_or_spawn()?;
             if !force {
                 if let Some(s) = status_of(&client, &v)? {
@@ -691,7 +821,7 @@ fn run(cli: Cli) -> Result<i32> {
             }
             let Response::FlowStarted { url, flow_id } = client.request(&Request::Unlock {
                 vault_path: v.path.clone(),
-                suggest_secs,
+                suggest_secs: None,
             })?
             else {
                 bail!("unexpected daemon response");
