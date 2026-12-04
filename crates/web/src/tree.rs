@@ -210,14 +210,14 @@ pub fn tree_view(props: &TreeViewProps) -> Html {
                         <span class="tree-label">{ &l.label }</span>
                         if let Some((class, text)) = marker { <span class={class}>{ text }</span> }
                         if let Some(d) = &l.description {
-                            <span class="tree-desc">{ format!("  # {d}") }</span>
+                            <span class="tree-desc">{ format!("  {d}") }</span>
                         }
                     </div>
                 }
             }) }
             if props.summary {
                 <div class="tree-summary muted">{ format!(
-                    "{n} secret{}, {folders} folder{}",
+                    "{n} secret{} · {folders} folder{}",
                     if n == 1 { "" } else { "s" },
                     if folders == 1 { "" } else { "s" }
                 ) }</div>

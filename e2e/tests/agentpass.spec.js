@@ -255,7 +255,7 @@ test("secrets editor: passkey, add, rename folder, delete, save", async ({ page 
     await page.locator(".tree-line", { hasText: "OLD_TOKEN" }).click();
     await page.getByRole("button", { name: "Delete", exact: true }).click();
     await expect(page.getByText("3 unsaved changes")).toBeVisible();
-    await page.getByRole("button", { name: "> Save", exact: true }).click();
+    await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page.getByText("Saved 3 changes")).toBeVisible();
     await page.getByRole("button", { name: /Done: close editor/ }).click();
     await expect(page.getByRole("heading", { name: "All set" })).toBeVisible();

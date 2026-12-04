@@ -75,7 +75,7 @@ fn app() -> Html {
     let token = (*token).clone().unwrap_or_default();
 
     let body = match &*phase {
-        Phase::Loading => html! { <p class="muted">{ "> loading…" }</p> },
+        Phase::Loading => html! { <p class="muted">{ "Loading…" }</p> },
         Phase::Fatal(msg) => html! {
             <>
                 <h1>{ "Link not usable" }</h1>
@@ -85,7 +85,7 @@ fn app() -> Html {
         },
         Phase::Done(msg) => html! {
             <div class="done">
-                <div class="check" aria-hidden="true">{ "[ OK ]" }</div>
+                <div class="check" aria-hidden="true">{ "✓" }</div>
                 <h1>{ "All set" }</h1>
                 <p>{ msg }</p>
                 <p class="muted">{ "You can close this tab and return to your agent." }</p>
@@ -114,13 +114,13 @@ fn app() -> Html {
     html! {
         <main class={classes!(wide.then_some("wide"))}>
             <header class="brand">
-                <span class="logo" aria-hidden="true">{ "🔐" }</span>
-                <span>{ "agentpass" }</span>
-                <span class="cursor" aria-hidden="true">{ "_" }</span>
+                <span class="dot" aria-hidden="true"></span>
+                <b>{ "agentpass" }</b>
+                <span>{ "· localhost" }</span>
             </header>
             <section class="card">{ body }</section>
             <footer class="muted">
-                { "Served by your local agentpass daemon. Secrets never leave this machine." }
+                { "served by your local agentpass daemon · secrets never leave this machine" }
             </footer>
         </main>
     }
@@ -301,11 +301,6 @@ fn unlock(props: &UnlockProps) -> Html {
         })
     };
 
-    let suggestion = props
-        .info
-        .suggested_duration_secs
-        .map(|s| format!("Your agent suggested: {}", duration::describe(s)));
-
     html! {
         <form {onsubmit}>
             <h1>{ "Unlock vault" }</h1>
@@ -314,7 +309,7 @@ fn unlock(props: &UnlockProps) -> Html {
             <fieldset>
                 <legend>{ "Keep unlocked for" }</legend>
                 <DurationPicker value={*choice} {onchange} />
-                if let Some(s) = suggestion { <small class="muted">{ s }</small> }
+                <small class="muted">{ "Locks again on its own." }</small>
             </fieldset>
             if let Some(e) = &*error { <p class="error" role="alert">{ e }</p> }
             <button type="submit" class="primary" disabled={*busy}>
