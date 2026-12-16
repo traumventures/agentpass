@@ -28,6 +28,7 @@ export async function sandbox() {
     AGENTPASS_PORT: String(port),
     AGENTPASS_FILE: join(dir, "secrets.agentpass.toml"),
     NO_COLOR: "1",
+    XDG_CONFIG_HOME: join(dir, "config"),
   };
   delete env.XDG_SESSION_ID;
 
@@ -43,20 +44,36 @@ export async function sandbox() {
     const done = new Promise((ok) =>
       child.on("close", (code) => ok({ code, stdout, stderr })),
     );
-    /** Resolves with the first http URL printed on stdout. */
+    /** Resolves with the first http URL printed on stdout, else stderr
+     * (`get --reveal` keeps stdout for the value). */
     const url = new Promise((ok, fail) => {
       const check = () => {
-        const m = stdout.match(/http:\/\/localhost:\d+\/\S+/);
+        const m = (stdout + stderr).match(/http:\/\/localhost:\d+\/\S+/);
         if (m) ok(m[0]);
       };
       child.stdout.on("data", check);
+      child.stderr.on("data", check);
       child.on("close", () => {
         check();
         fail(new Error(`no URL printed; stderr: ${stderr}`));
       });
     });
     url.catch(() => {});
-    return { child, done, url };
+    /** Resolves with the n-th http URL printed on stdout (from 0). */
+    const urlAt = (n) =>
+      new Promise((ok, fail) => {
+        const check = () => {
+          const all = stdout.match(/http:\/\/localhost:\d+\/\S+/g) ?? [];
+          if (all.length > n) ok(all[n]);
+        };
+        child.stdout.on("data", check);
+        check();
+        child.on("close", () => {
+          check();
+          fail(new Error(`no URL #${n} printed; stderr: ${stderr}`));
+        });
+      });
+    return { child, done, url, urlAt };
   }
 
   const run = (args, opts) => start(args, opts).done;

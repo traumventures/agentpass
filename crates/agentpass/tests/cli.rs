@@ -16,7 +16,7 @@ fn full_cycle_through_the_real_daemon() {
 
     sb.put("DB_PASSWORD", b"pa55", Some("postgres"));
     let toml = std::fs::read_to_string(sb.vault()).unwrap();
-    assert!(toml.contains("[secrets.DB_PASSWORD]") && !toml.contains("pa55"));
+    assert!(toml.contains("[items.DB_PASSWORD]") && !toml.contains("pa55"));
 
     assert_eq!(code(&sb.run(&["get", "DB_PASSWORD"], None)), 3);
     assert_eq!(code(&sb.run(&["status"], None)), 3);
@@ -41,7 +41,16 @@ fn full_cycle_through_the_real_daemon() {
     let list: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
     assert_eq!(
         list,
-        serde_json::json!([{"key": "DB_PASSWORD", "description": "postgres"}])
+        serde_json::json!([{
+            "key": "DB_PASSWORD",
+            "type": "secret",
+            "description": "postgres",
+            "url": null,
+            "username": null,
+            "labels": [],
+            "agents": "use",
+            "fields": ["value"],
+        }])
     );
 
     assert!(sb.run(&["lock"], None).status.success());
@@ -609,4 +618,55 @@ fn agents_add_secrets_while_locked_without_seeing_them() {
     let list = sb.run(&["list", "--json"], None);
     let list: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
     assert_eq!(list.as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn imports_a_bitwarden_export_once() {
+    let mut sb = Sandbox::new();
+    sb.start_daemon();
+    let csv = sb.dir.path().join("bitwarden.csv");
+    std::fs::write(
+        &csv,
+        "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\n\
+         Banking,1,login,Sparkasse Köln,,,0,https://www.sparkasse.de/,leo,s3cret-pw,\n\
+         ,,note,WLAN,pw: wlan-pw,,0,,,,\n",
+    )
+    .unwrap();
+    let file = csv.to_str().unwrap();
+
+    let out = sb.run(&["import", "--from", "bitwarden", file, "--dry-run"], None);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let preview = String::from_utf8_lossy(&out.stdout);
+    assert!(preview
+        .contains("+ Banking/Sparkasse-Koeln\tlogin\thttps://www.sparkasse.de/\tleo\tpassword"));
+    assert!(!preview.contains("s3cret-pw"));
+    assert_eq!(
+        code(&sb.run(&["import", "--from", "bitwarden", file], None)),
+        2,
+        "needs --yes"
+    );
+
+    let out = sb.run(&["import", "--from", "bitwarden", file, "--yes"], None);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let toml = std::fs::read_to_string(sb.vault()).unwrap();
+    assert!(!toml.contains("s3cret-pw") && !toml.contains("wlan-pw"));
+
+    // Imported again: nothing new.
+    let out = sb.run(&["import", "--from", "bitwarden", file, "--yes"], None);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("0 new, 2 already there"));
+
+    sb.unlock(900);
+    assert_eq!(
+        sb.run(&["get", "Banking/Sparkasse-Koeln"], None).stdout,
+        b"s3cret-pw"
+    );
+    assert_eq!(sb.run(&["get", "WLAN"], None).stdout, b"pw: wlan-pw");
 }

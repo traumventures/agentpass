@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 use crate::secmem::SecureBuf;
 
 pub const MAX_HEADER: usize = 64 * 1024;
+/// Largest secret a request may carry after its line (a paper key).
+pub const MAX_PAYLOAD: usize = 4096;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -28,9 +30,14 @@ pub enum Request {
         name: Option<String>,
         label: Option<String>,
     },
+    /// Starts registering another passkey. Needs a grant from a confirmed
+    /// [`ConfirmAction::Enroll`]: a passkey slipped in by a program (a
+    /// virtual authenticator) would otherwise be as good as the person's.
     Enroll {
         vault_path: PathBuf,
         label: Option<String>,
+        #[serde(default)]
+        grant: Option<String>,
     },
     Unlock {
         vault_path: PathBuf,
@@ -51,6 +58,26 @@ pub enum Request {
     Get {
         vault_path: PathBuf,
         key: String,
+        /// Field of the item; its main field when absent.
+        #[serde(default)]
+        field: Option<String>,
+        /// A confirmed [`ConfirmAction::Reveal`] or [`ConfirmAction::Export`]
+        /// (the flow id): reads items closed to agents, even while locked.
+        #[serde(default)]
+        grant: Option<String>,
+    },
+    /// Starts a browser flow in which a person confirms `action` with a
+    /// passkey. Actions that change the vault run when confirmed; reading
+    /// and enrolling hand out a grant (the flow id) for five minutes.
+    Confirm {
+        vault_path: PathBuf,
+        action: ConfirmAction,
+    },
+    /// Unlocks with a paper key, sent as `len` raw bytes after the line.
+    UnlockRecovery {
+        vault_path: PathBuf,
+        duration_secs: u64,
+        len: usize,
     },
     /// Renames secrets (old, new); needs the vault unlocked because values
     /// are re-encrypted under their new names. All or nothing.
@@ -58,10 +85,68 @@ pub enum Request {
         vault_path: PathBuf,
         renames: Vec<(String, String)>,
     },
+    /// Reseals and signs items changed while the vault is unlocked (see
+    /// `Vault::settle`); does nothing while locked.
+    Settle {
+        vault_path: PathBuf,
+    },
+    /// What of the vault's metadata is signed; needs it unlocked.
+    Verify {
+        vault_path: PathBuf,
+    },
+    /// Write the emergency export of an unlocked vault to `out` (absolute,
+    /// ending in `.kdbx.age`): every item as KeePass, encrypted to the
+    /// vault's paper keys only. Needs signed metadata and a paper key.
+    BackupExport {
+        vault_path: PathBuf,
+        out: PathBuf,
+    },
     Lock {
         vault_path: Option<PathBuf>,
     },
     Shutdown,
+}
+
+/// What only a person may do: anything that gives agents more than they
+/// have. Agents can ask, but the confirmation needs a passkey of the vault.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum ConfirmAction {
+    /// Read an item that is closed to agents (`get --reveal`).
+    Reveal { key: String },
+    /// Read every item, for `export`.
+    Export,
+    /// Open an item to agents: seal its fields with `agents = "use"`.
+    OpenItem { key: String },
+    /// Change who the vault is shared with.
+    VaultInfo {
+        scope: Option<crate::vault::Scope>,
+        owners: Vec<String>,
+    },
+    /// Add a paper key (an age recipient).
+    AddRecovery { label: String, recipient: String },
+    /// Remove a passkey or paper key (by label or id) and rotate the key.
+    RemoveKey {
+        passkey: Option<String>,
+        recovery: Option<String>,
+    },
+    /// Register another passkey (then [`Request::Enroll`] with the grant),
+    /// for `owner` (one of the vault's owners) if given.
+    Enroll {
+        #[serde(default)]
+        owner: Option<String>,
+    },
+    /// Accept the vault's scope, owners and keys as they are now: signs
+    /// them into the vault key file. Needed once per vault (after the
+    /// upgrade to signed metadata) and whenever they were changed by
+    /// editing the file.
+    AcceptVault,
+    /// Accept the metadata (type, URL, user name, agent access) of these
+    /// items as it is now and sign it; every unverified item when empty.
+    AcceptItems {
+        #[serde(default)]
+        keys: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,6 +173,18 @@ pub enum Response {
     },
     Locked {
         count: usize,
+    },
+    /// Answer to [`Request::Verify`].
+    Verified {
+        /// Whether the keys, scope and owners match the vault key file.
+        vault_signed: bool,
+        /// Items whose metadata is not signed (closed to agents until
+        /// accepted).
+        unverified: Vec<String>,
+    },
+    /// Answer to [`Request::BackupExport`].
+    BackupExported {
+        items: usize,
     },
     Ok,
     Error {
@@ -251,12 +348,17 @@ impl Client {
         let mut line = serde_json::to_vec(req)?;
         line.push(b'\n');
         stream.write_all(&line)?;
-        let header = read_line(&mut stream)?;
+        let resp = Self::read_response(&mut stream)?;
+        Ok((stream, resp))
+    }
+
+    fn read_response(stream: &mut UnixStream) -> Result<Response> {
+        let header = read_line(stream)?;
         let resp: Response = serde_json::from_slice(&header).context("invalid daemon response")?;
         if let Response::Error { code, message } = resp {
             return Err(DaemonError { code, message }.into());
         }
-        Ok((stream, resp))
+        Ok(resp)
     }
 
     pub fn request(&self, req: &Request) -> Result<Response> {
@@ -265,9 +367,24 @@ impl Client {
 
     /// Fetches a secret value into locked memory.
     pub fn get_secret(&self, vault_path: &Path, key: &str) -> Result<SecureBuf> {
+        self.get_field(vault_path, key, None, None)
+    }
+
+    /// Fetches one field of an item (its main field for `None`) into locked
+    /// memory. Items closed to agents need `grant`, the id of a confirmation
+    /// a person gave with a passkey (see [`ConfirmAction`]).
+    pub fn get_field(
+        &self,
+        vault_path: &Path,
+        key: &str,
+        field: Option<&str>,
+        grant: Option<&str>,
+    ) -> Result<SecureBuf> {
         let (mut stream, resp) = self.send(&Request::Get {
             vault_path: vault_path.to_owned(),
             key: key.to_owned(),
+            field: field.map(str::to_owned),
+            grant: grant.map(str::to_owned),
         })?;
         let Response::Secret { len } = resp else {
             bail!("unexpected daemon response");
@@ -278,6 +395,31 @@ impl Client {
         let mut buf = SecureBuf::new(len)?;
         stream.read_exact(buf.as_mut_slice())?;
         Ok(buf)
+    }
+
+    /// Unlocks a vault with a paper key. The key goes as raw bytes after the
+    /// request line, never inside the JSON.
+    pub fn unlock_recovery(
+        &self,
+        vault_path: &Path,
+        paper_key: &[u8],
+        duration_secs: u64,
+    ) -> Result<Response> {
+        if paper_key.is_empty() || paper_key.len() > MAX_PAYLOAD {
+            bail!("not a paper key");
+        }
+        let req = Request::UnlockRecovery {
+            vault_path: vault_path.to_owned(),
+            duration_secs,
+            len: paper_key.len(),
+        };
+        let mut stream = UnixStream::connect(&self.path)
+            .with_context(|| format!("connecting to {}", self.path.display()))?;
+        let mut line = serde_json::to_vec(&req)?;
+        line.push(b'\n');
+        stream.write_all(&line)?;
+        stream.write_all(paper_key)?;
+        Self::read_response(&mut stream)
     }
 }
 

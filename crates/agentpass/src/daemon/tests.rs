@@ -7,6 +7,7 @@ fn daemon() -> Daemon {
         port: 1,
         last_activity: Mutex::new(Instant::now()),
         shutdown: tokio::sync::Notify::new(),
+        known: None,
     }
 }
 
@@ -73,8 +74,42 @@ fn get(d: &Daemon, path: &Path, key: &str) -> Result<Vec<u8>, Fail> {
     d.handle(Request::Get {
         vault_path: path.to_owned(),
         key: key.into(),
+        field: None,
+        grant: None,
     })
     .map(|(_, s)| s.unwrap().as_slice().to_vec())
+}
+
+fn get_granted(d: &Daemon, path: &Path, key: &str, grant: &str) -> Result<Vec<u8>, Fail> {
+    d.handle(Request::Get {
+        vault_path: path.to_owned(),
+        key: key.into(),
+        field: None,
+        grant: Some(grant.into()),
+    })
+    .map(|(_, s)| s.unwrap().as_slice().to_vec())
+}
+
+/// A person confirms `action` with the passkey in the browser. Returns the
+/// flow id, the grant for actions that hand one out.
+fn confirm(d: &Daemon, path: &Path, prf: &[u8; 32], action: ConfirmAction) -> Result<String, Fail> {
+    let (resp, _) = d.handle(Request::Confirm {
+        vault_path: path.to_owned(),
+        action,
+    })?;
+    let (flow_id, token) = token_of(&resp);
+    let proto::FlowInfo::Confirm(info) = d.flow_info(&token).unwrap() else {
+        panic!("expected a confirmation")
+    };
+    assert!(!info.action.is_empty());
+    d.complete_flow(
+        &token,
+        FlowCompletion::Confirmed {
+            credential_id: CRED.into(),
+            prf_output: crypto::b64url(prf),
+        },
+    )?;
+    Ok(flow_id)
 }
 
 #[test]
@@ -197,20 +232,40 @@ fn enroll_adds_a_second_passkey_that_unlocks() {
     let d = daemon();
     let prf = [5u8; 32];
     let path = setup_vault(&d, dir.path(), &prf);
+    // Unlocked or not, a new passkey needs an enrolled one to confirm it:
+    // otherwise an agent could register a virtual authenticator.
+    unlock(&d, &path, &prf, 900).unwrap();
     let e = d
         .handle(Request::Enroll {
             vault_path: path.clone(),
             label: None,
+            grant: None,
         })
         .unwrap_err();
-    assert_eq!(e.code, ErrorCode::Locked);
-    unlock(&d, &path, &prf, 900).unwrap();
+    assert_eq!(e.code, ErrorCode::Declined);
+    d.lock_all("test");
+    assert_eq!(
+        confirm(&d, &path, &[1u8; 32], ConfirmAction::Enroll { owner: None })
+            .unwrap_err()
+            .code,
+        ErrorCode::Invalid
+    );
+    let grant = confirm(&d, &path, &prf, ConfirmAction::Enroll { owner: None }).unwrap();
     let (resp, _) = d
         .handle(Request::Enroll {
             vault_path: path.clone(),
             label: Some("Backup".into()),
+            grant: Some(grant.clone()),
         })
         .unwrap();
+    let e = d
+        .handle(Request::Enroll {
+            vault_path: path.clone(),
+            label: None,
+            grant: Some(grant),
+        })
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Declined, "a grant enrolls once");
     let (_, token) = token_of(&resp);
     let proto::FlowInfo::Enroll(info) = d.flow_info(&token).unwrap() else {
         panic!()
@@ -333,4 +388,639 @@ fn several_links_stay_valid_and_one_unlock_answers_all() {
         .collect();
     assert!(d.flow_info(&tokens[0]).is_err());
     assert!(d.flow_info(&tokens[1]).is_ok());
+}
+
+#[test]
+fn unlocking_a_version_1_vault_upgrades_it_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = daemon();
+    let key = crypto::PrivateKey::generate().unwrap();
+    let public = key.public_key();
+    let prf = [7u8; 32];
+    let text = format!(
+        "version = 1\nvault_id = \"01OLD\"\nname = \"old\"\npublic_key = \"{}\"\n\n\
+         [[passkeys]]\nlabel = \"one\"\ncredential_id = \"{CRED}\"\nprf_salt = \"s1\"\nwrapped_private_key = \"{}\"\n\n\
+         [secrets.API_TOKEN]\nvalue = \"{}\"\n",
+        crypto::b64(&public),
+        crypto::wrap_private_key(&key, &prf, "01OLD", CRED).unwrap(),
+        crypto::seal_value(&public, "01OLD", "API_TOKEN", b"tok").unwrap(),
+    );
+    let path = dir.path().join("secrets.agentpass.toml");
+    std::fs::write(&path, text).unwrap();
+
+    unlock(&d, &path, &prf, 900).unwrap();
+    assert_eq!(get(&d, &path, "API_TOKEN").unwrap(), b"tok");
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.contains("version = 2"), "{saved}");
+    assert!(!saved.contains("wrapped_private_key"), "{saved}");
+
+    let d2 = daemon();
+    unlock(&d2, &path, &prf, 900).unwrap();
+    assert_eq!(get(&d2, &path, "API_TOKEN").unwrap(), b"tok");
+}
+
+fn add_paper_key(d: &Daemon, path: &Path, prf: &[u8; 32], label: &str) -> age::x25519::Identity {
+    let id = age::x25519::Identity::generate();
+    confirm(
+        d,
+        path,
+        prf,
+        ConfirmAction::AddRecovery {
+            label: label.into(),
+            recipient: id.to_public().to_string(),
+        },
+    )
+    .unwrap();
+    id
+}
+
+fn unlock_paper(d: &Daemon, path: &Path, id: &age::x25519::Identity) -> Result<(), Fail> {
+    use age::secrecy::ExposeSecret;
+    let secret = id.to_string();
+    let bytes = secret.expose_secret().as_bytes();
+    let mut buf = SecureBuf::new(bytes.len()).unwrap();
+    buf.as_mut_slice().copy_from_slice(bytes);
+    d.handle_payload(
+        Request::UnlockRecovery {
+            vault_path: path.to_owned(),
+            duration_secs: 900,
+            len: bytes.len(),
+        },
+        Some(buf),
+    )
+    .map(|_| ())
+}
+
+#[test]
+fn a_paper_key_unlocks_and_removing_it_rotates_the_vault_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = daemon();
+    let prf = [42u8; 32];
+    let path = setup_vault(&d, dir.path(), &prf);
+    let mut v = Vault::load(&path).unwrap();
+    v.set_secret("TOKEN", b"s3cr3t", None).unwrap();
+    v.save().unwrap();
+
+    unlock(&d, &path, &prf, 900).unwrap();
+    let paper = add_paper_key(&d, &path, &prf, "Safe");
+    assert_eq!(Vault::load(&path).unwrap().file.recovery[0].label, "Safe");
+    let before = std::fs::read_to_string(&path).unwrap();
+
+    let d2 = daemon();
+    let stranger = age::x25519::Identity::generate();
+    assert_eq!(
+        unlock_paper(&d2, &path, &stranger).unwrap_err().code,
+        ErrorCode::Invalid
+    );
+    unlock_paper(&d2, &path, &paper).unwrap();
+    assert_eq!(get(&d2, &path, "TOKEN").unwrap(), b"s3cr3t");
+
+    confirm(
+        &d,
+        &path,
+        &prf,
+        ConfirmAction::RemoveKey {
+            passkey: None,
+            recovery: Some("Safe".into()),
+        },
+    )
+    .unwrap();
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert_ne!(before, after);
+    assert!(Vault::load(&path).unwrap().file.recovery.is_empty());
+    assert_eq!(get(&d, &path, "TOKEN").unwrap(), b"s3cr3t");
+    assert_eq!(
+        unlock_paper(&daemon(), &path, &paper).unwrap_err().code,
+        ErrorCode::Invalid
+    );
+    unlock(&daemon(), &path, &prf, 900).unwrap();
+}
+
+#[test]
+fn removing_the_last_way_in_is_refused_and_names_must_be_unique() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = daemon();
+    let prf = [42u8; 32];
+    let path = setup_vault(&d, dir.path(), &prf);
+    let remove = |name: &str| ConfirmAction::RemoveKey {
+        passkey: Some(name.into()),
+        recovery: None,
+    };
+    let e = confirm(&d, &path, &prf, remove("YubiKey")).unwrap_err();
+    assert_eq!(e.code, ErrorCode::Invalid, "{}", e.message);
+    let e = confirm(&d, &path, &prf, remove("Nope")).unwrap_err();
+    assert_eq!(e.code, ErrorCode::NotFound);
+    assert!(Vault::load(&path).unwrap().file.passkeys.len() == 1);
+
+    let labels = [
+        ("A".to_string(), "01ABCDEFGH".to_string()),
+        ("A".into(), "01XYZ".into()),
+    ];
+    assert_eq!(
+        find_one(labels.iter().map(|(a, b)| (a, b)), "A", "key")
+            .unwrap_err()
+            .code,
+        ErrorCode::Invalid
+    );
+    assert_eq!(
+        find_one(labels.iter().map(|(a, b)| (a, b)), "01ABCDEF", "key").unwrap(),
+        0
+    );
+    assert_eq!(
+        find_one(labels.iter().map(|(a, b)| (a, b)), "01XYZ", "key").unwrap(),
+        1
+    );
+    assert_eq!(
+        find_one(labels.iter().map(|(a, b)| (a, b)), "01X", "key")
+            .unwrap_err()
+            .code,
+        ErrorCode::NotFound
+    );
+}
+
+#[test]
+fn items_closed_to_agents_open_only_with_a_passkey_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = daemon();
+    let prf = [42u8; 32];
+    let path = setup_vault(&d, dir.path(), &prf);
+    let mut v = Vault::load(&path).unwrap();
+    v.set_meta(
+        "visa",
+        vault::ItemMeta {
+            kind: Some(vault::ItemType::Card),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    v.set_field("visa", "number", b"4111").unwrap();
+    v.set_secret("TOKEN", b"tok", None).unwrap();
+    v.save().unwrap();
+    unlock(&d, &path, &prf, 900).unwrap();
+    assert_eq!(
+        get(&d, &path, "visa").unwrap_err().code,
+        ErrorCode::Declined
+    );
+
+    // Editing the file to open the item changes nothing: the access is
+    // sealed into the value.
+    let mut v = Vault::load(&path).unwrap();
+    v.file.secrets.get_mut("visa").unwrap().agents = Some(vault::AgentAccess::Use);
+    v.save().unwrap();
+    assert_eq!(
+        get(&d, &path, "visa").unwrap_err().code,
+        ErrorCode::Declined
+    );
+    // Neither does a grant for another item, or a made-up one.
+    let other = confirm(
+        &d,
+        &path,
+        &prf,
+        ConfirmAction::Reveal {
+            key: "TOKEN".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        get_granted(&d, &path, "visa", &other).unwrap_err().code,
+        ErrorCode::Declined
+    );
+    assert_eq!(
+        get_granted(&d, &path, "visa", "made-up").unwrap_err().code,
+        ErrorCode::Declined
+    );
+
+    // A confirmed reveal hands it out for a while, also while locked.
+    let grant = confirm(
+        &d,
+        &path,
+        &prf,
+        ConfirmAction::Reveal { key: "visa".into() },
+    )
+    .unwrap();
+    assert_eq!(get_granted(&d, &path, "visa", &grant).unwrap(), b"4111");
+    assert_eq!(get_granted(&d, &path, "visa", &grant).unwrap(), b"4111");
+    d.lock_all("test");
+    assert!(
+        get_granted(&d, &path, "visa", &grant).is_err(),
+        "lock ends grants"
+    );
+    let grant = confirm(
+        &d,
+        &path,
+        &prf,
+        ConfirmAction::Reveal { key: "visa".into() },
+    )
+    .unwrap();
+    assert_eq!(get_granted(&d, &path, "visa", &grant).unwrap(), b"4111");
+    for g in d.lock_state().grants.values_mut() {
+        g.expires = Instant::now();
+    }
+    d.reap();
+    assert!(
+        get_granted(&d, &path, "visa", &grant).is_err(),
+        "grants expire"
+    );
+
+    // An export grant covers every item.
+    let export = confirm(&d, &path, &prf, ConfirmAction::Export).unwrap();
+    assert_eq!(get_granted(&d, &path, "visa", &export).unwrap(), b"4111");
+    assert_eq!(get_granted(&d, &path, "TOKEN", &export).unwrap(), b"tok");
+
+    // Opening the item for agents takes a confirmation, which reseals it.
+    confirm(
+        &d,
+        &path,
+        &prf,
+        ConfirmAction::OpenItem { key: "visa".into() },
+    )
+    .unwrap();
+    unlock(&d, &path, &prf, 900).unwrap();
+    assert_eq!(get(&d, &path, "visa").unwrap(), b"4111");
+    assert_eq!(
+        Vault::load(&path).unwrap().file.secrets["visa"].agents,
+        Some(vault::AgentAccess::Use)
+    );
+}
+
+#[test]
+fn closing_an_item_holds_and_a_declined_confirmation_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = daemon();
+    let prf = [42u8; 32];
+    let path = setup_vault(&d, dir.path(), &prf);
+    let mut v = Vault::load(&path).unwrap();
+    v.set_secret("TOKEN", b"tok", None).unwrap();
+    v.set_meta(
+        "TOKEN",
+        vault::ItemMeta {
+            agents: Some(vault::AgentAccess::None),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    v.save().unwrap();
+    unlock(&d, &path, &prf, 900).unwrap();
+    assert_eq!(
+        get(&d, &path, "TOKEN").unwrap_err().code,
+        ErrorCode::Declined
+    );
+    // Unlocking resealed it closed, so declaring it open again does not help.
+    let mut v = Vault::load(&path).unwrap();
+    v.file.secrets.get_mut("TOKEN").unwrap().agents = None;
+    v.save().unwrap();
+    assert_eq!(
+        get(&d, &path, "TOKEN").unwrap_err().code,
+        ErrorCode::Declined
+    );
+
+    let (resp, _) = d
+        .handle(Request::Confirm {
+            vault_path: path.clone(),
+            action: ConfirmAction::VaultInfo {
+                scope: Some(vault::Scope::Private),
+                owners: vec!["leonard".into()],
+            },
+        })
+        .unwrap();
+    let (flow_id, token) = token_of(&resp);
+    assert_eq!(
+        d.complete_flow(&token, FlowCompletion::Declined)
+            .unwrap_err()
+            .code,
+        ErrorCode::Declined
+    );
+    let (resp, _) = d.handle(Request::FlowStatus { flow_id }).unwrap();
+    assert!(matches!(
+        resp,
+        Response::FlowState {
+            state: FlowState::Failed { .. }
+        }
+    ));
+    assert!(Vault::load(&path).unwrap().file.owners.is_empty());
+    confirm(
+        &d,
+        &path,
+        &prf,
+        ConfirmAction::VaultInfo {
+            scope: Some(vault::Scope::Private),
+            owners: vec!["leonard".into()],
+        },
+    )
+    .unwrap();
+    let v = Vault::load(&path).unwrap();
+    assert_eq!(v.file.owners, vec!["leonard".to_owned()]);
+    assert_eq!(v.file.scope, Some(vault::Scope::Private));
+}
+
+fn verify(d: &Daemon, path: &Path) -> (bool, Vec<String>) {
+    let (resp, _) = d
+        .handle(Request::Verify {
+            vault_path: path.to_owned(),
+        })
+        .unwrap();
+    let Response::Verified {
+        vault_signed,
+        unverified,
+    } = resp
+    else {
+        panic!("expected Verified")
+    };
+    (vault_signed, unverified)
+}
+
+#[test]
+fn edits_by_hand_wait_for_a_person_to_accept_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = daemon();
+    let prf = [6u8; 32];
+    let path = setup_vault(&d, dir.path(), &prf);
+    unlock(&d, &path, &prf, 900).unwrap();
+    assert_eq!(verify(&d, &path), (true, vec![]));
+
+    // A paper key added to the file by hand gets nothing re-encrypted to it.
+    let stranger = age::x25519::Identity::generate();
+    let mut v = Vault::load(&path).unwrap();
+    v.file.recovery.push(vault::RecoveryEntry {
+        label: "mine".into(),
+        recipient: stranger.to_public().to_string(),
+        created: None,
+    });
+    // A card stored without the key.
+    v.set_meta(
+        "card",
+        vault::ItemMeta {
+            kind: Some(vault::ItemType::Card),
+            url: Some("https://shop.example".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    v.set_field("card", "number", b"4111").unwrap();
+    v.save().unwrap();
+    d.handle(Request::Settle {
+        vault_path: path.clone(),
+    })
+    .unwrap();
+    assert_eq!(verify(&d, &path), (false, vec!["card".to_owned()]));
+    let e = confirm(
+        &d,
+        &path,
+        &prf,
+        ConfirmAction::AddRecovery {
+            label: "safe".into(),
+            recipient: age::x25519::Identity::generate().to_public().to_string(),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Invalid);
+    d.lock_all("test");
+    assert!(unlock_paper(&d, &path, &stranger).is_err());
+
+    unlock(&d, &path, &prf, 900).unwrap();
+    confirm(&d, &path, &prf, ConfirmAction::AcceptVault).unwrap();
+    confirm(&d, &path, &prf, ConfirmAction::AcceptItems { keys: vec![] }).unwrap();
+    assert_eq!(verify(&d, &path), (true, vec![]));
+}
+
+#[test]
+fn the_vault_page_shows_each_field_only_with_a_passkey() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = daemon();
+    d.known = Some(dir.path().join("known-vaults"));
+    let prf = [7u8; 32];
+    let path = setup_vault(&d, dir.path(), &prf);
+    let shown = path.display().to_string();
+    assert_eq!(d.known_vaults().len(), 1);
+    assert!(d.open_vault("/elsewhere.agentpass.toml").is_err());
+    let token = d.open_vault(&shown).unwrap();
+
+    let reveal = |prf: &[u8; 32], key: &str, field: &str, code: bool| {
+        d.reveal(
+            &token,
+            proto::RevealRequest {
+                key: key.into(),
+                field: field.into(),
+                credential_id: CRED.into(),
+                prf_output: crypto::b64url(prf),
+                code,
+            },
+        )
+    };
+    assert!(
+        reveal(&prf, "web/GitHub", "password", false).is_err(),
+        "editor not open yet"
+    );
+    d.complete_flow(
+        &token,
+        FlowCompletion::EditAuth {
+            credential_id: CRED.into(),
+            prf_output: crypto::b64url(&prf),
+        },
+    )
+    .unwrap();
+    let edit = |k: &str, f: &str, v: &str| proto::EditOp::Field {
+        key: k.into(),
+        field: f.into(),
+        value: Some(v.into()),
+    };
+    let result = d
+        .apply_edit(
+            &token,
+            vec![
+                proto::EditOp::Meta {
+                    key: "web/GitHub".into(),
+                    kind: Some("login".into()),
+                    description: None,
+                    url: Some("https://github.com".into()),
+                    username: Some("leo".into()),
+                    labels: None,
+                },
+                edit("web/GitHub", "password", "hunter2"),
+                edit("web/GitHub", "totp", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"),
+            ],
+        )
+        .unwrap();
+    let item = &result.vault.secrets[0];
+    assert_eq!(item.kind.as_deref(), Some("login"));
+    assert_eq!(item.username.as_deref(), Some("leo"));
+    assert_eq!(item.fields, vec!["password", "totp"]);
+    assert_eq!(item.agents.as_deref(), Some("use"));
+
+    assert!(
+        reveal(&[8u8; 32], "web/GitHub", "password", false).is_err(),
+        "wrong passkey"
+    );
+    let shown = reveal(&prf, "web/GitHub", "password", false).unwrap();
+    assert_eq!(shown.value, "hunter2");
+    assert_eq!(shown.valid_secs, None);
+    let code = reveal(&prf, "web/GitHub", "totp", true).unwrap();
+    assert_eq!(code.value.len(), 6);
+    assert!(code.valid_secs.is_some_and(|s| (1..=30).contains(&s)));
+    assert!(reveal(&prf, "web/GitHub", "nope", false).is_err());
+}
+
+#[test]
+fn the_emergency_export_opens_with_a_paper_key_and_keepass() {
+    use std::io::Read;
+    let dir = tempfile::tempdir().unwrap();
+    let d = daemon();
+    let prf = [42u8; 32];
+    let path = setup_vault(&d, dir.path(), &prf);
+    let mut v = Vault::load(&path).unwrap();
+    v.set_secret("TOKEN", b"s3cr3t", None).unwrap();
+    v.save().unwrap();
+    let out = dir.path().join("demo.kdbx.age");
+    let export = |d: &Daemon, out: &Path| {
+        d.handle(Request::BackupExport {
+            vault_path: path.clone(),
+            out: out.to_owned(),
+        })
+    };
+    assert_eq!(
+        export(&d, &out).unwrap_err().code,
+        ErrorCode::Invalid,
+        "no paper key"
+    );
+    let paper = add_paper_key(&d, &path, &prf, "Safe");
+    assert_eq!(export(&d, &out).unwrap_err().code, ErrorCode::Locked);
+    unlock(&d, &path, &prf, 900).unwrap();
+    assert_eq!(
+        export(&d, &dir.path().join("demo.kdbx")).unwrap_err().code,
+        ErrorCode::Invalid
+    );
+    let (resp, _) = export(&d, &out).unwrap();
+    assert!(matches!(resp, Response::BackupExported { items: 1 }));
+
+    let armored = std::fs::read(&out).unwrap();
+    let decrypt = |id: &dyn age::Identity| {
+        let reader = age::armor::ArmoredReader::new(&armored[..]);
+        let mut r = age::Decryptor::new(reader)
+            .unwrap()
+            .decrypt(std::iter::once(id))?;
+        let mut kdbx = Vec::new();
+        r.read_to_end(&mut kdbx).unwrap();
+        Ok::<_, age::DecryptError>(kdbx)
+    };
+    assert!(decrypt(&age::x25519::Identity::generate()).is_err());
+    let kdbx = decrypt(&paper).unwrap();
+    let db = keepass::Database::open(
+        &mut &kdbx[..],
+        keepass::DatabaseKey::new().with_password(crate::backup::EMERGENCY_KDBX_PASSWORD),
+    )
+    .unwrap();
+    let entry = db.iter_all_entries().next().unwrap();
+    assert_eq!(entry.get_title(), Some("TOKEN"));
+    assert_eq!(entry.get_password(), Some("s3cr3t"));
+
+    // A paper key added by editing the file gets nothing.
+    let mut v = Vault::load(&path).unwrap();
+    v.file.recovery.push(vault::RecoveryEntry {
+        label: "planted".into(),
+        recipient: age::x25519::Identity::generate().to_public().to_string(),
+        created: None,
+    });
+    v.save().unwrap();
+    assert_eq!(export(&d, &out).unwrap_err().code, ErrorCode::Invalid);
+}
+
+#[test]
+fn backup_copies_exports_commits_and_pushes() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = daemon();
+    let prf = [42u8; 32];
+    let path = setup_vault(&d, dir.path(), &prf);
+    let mut v = Vault::load(&path).unwrap();
+    v.set_secret("TOKEN", b"s3cr3t", None).unwrap();
+    v.save().unwrap();
+    add_paper_key(&d, &path, &prf, "Safe");
+
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let remote = dir.path().join("remote.git");
+    git(&["init", "--quiet", "--bare", remote.to_str().unwrap()]);
+    let backup = dir.path().join("backup");
+    let opts = crate::backup::BackupOptions {
+        dir: backup.clone(),
+        include: vec![],
+        export_every: Duration::from_secs(7 * 24 * 3600),
+    };
+    let export = |vault: &Path, out: &Path| {
+        d.handle(Request::BackupExport {
+            vault_path: vault.to_owned(),
+            out: out.to_owned(),
+        })
+        .map(|_| ())
+        .map_err(|f| {
+            crate::ipc::DaemonError {
+                code: f.code,
+                message: f.message,
+            }
+            .into()
+        })
+    };
+    let run = || crate::backup::run_backup_with(&opts, vec![path.clone()], &export);
+
+    // Locked and never exported: copied, but not ok.
+    let s = run();
+    assert!(!s.ok);
+    assert!(
+        s.vaults[0].error.as_deref().unwrap().contains("missing"),
+        "{s:?}"
+    );
+    assert!(backup.join(&s.vaults[0].file).exists());
+
+    git(&[
+        "-C",
+        backup.to_str().unwrap(),
+        "remote",
+        "add",
+        "origin",
+        remote.to_str().unwrap(),
+    ]);
+    unlock(&d, &path, &prf, 900).unwrap();
+    let s = run();
+    assert!(s.ok, "{s:?}");
+    assert_eq!(s.remotes.len(), 1);
+    assert_eq!(s.last_ok_at.as_deref(), Some(s.checked_at.as_str()));
+    let files = git(&[
+        "-C",
+        remote.to_str().unwrap(),
+        "ls-tree",
+        "-r",
+        "--name-only",
+        "main",
+    ]);
+    let export_file = s.vaults[0].export.clone().unwrap();
+    assert!(files.lines().any(|f| f == export_file), "{files}");
+    assert!(files.lines().any(|f| f == s.vaults[0].file), "{files}");
+    assert!(!files.contains("status.json"));
+    let status: crate::backup::BackupStatus =
+        serde_json::from_slice(&std::fs::read(backup.join("status.json")).unwrap()).unwrap();
+    assert_eq!(status, s);
+
+    // Nothing changed: no new commit, the export is not due.
+    let count = || {
+        git(&[
+            "-C",
+            remote.to_str().unwrap(),
+            "rev-list",
+            "--count",
+            "main",
+        ])
+    };
+    let before = count();
+    let s = run();
+    assert!(s.ok, "{s:?}");
+    assert_eq!(count(), before);
 }

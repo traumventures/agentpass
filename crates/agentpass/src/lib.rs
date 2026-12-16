@@ -2,10 +2,13 @@
 //!
 //! See the README for the security model.
 
+pub mod backup;
 pub mod cli;
 pub mod crypto;
 pub mod daemon;
+pub mod import;
 pub mod ipc;
 pub mod secmem;
 pub mod skill;
+pub mod totp;
 pub mod vault;

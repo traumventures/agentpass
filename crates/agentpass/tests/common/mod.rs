@@ -35,21 +35,27 @@ impl Sandbox {
         let dir = tempfile::tempdir().unwrap();
         let key = PrivateKey::generate().unwrap();
         let vault_id = "01TESTVAULT".to_owned();
-        let file = VaultFile {
-            version: vault::VERSION,
-            vault_id: vault_id.clone(),
-            name: "test".into(),
-            public_key: crypto::b64(&key.public_key()),
-            passkeys: vec![PasskeyEntry {
-                label: "test key".into(),
-                credential_id: CRED.into(),
-                prf_salt: crypto::b64url(&[1; 32]),
-                wrapped_private_key: crypto::wrap_private_key(&key, &PRF, &vault_id, CRED).unwrap(),
-                created: None,
-            }],
-            secrets: Default::default(),
+        let mut file = VaultFile::new(vault_id, "test".into(), &key);
+        file.passkeys.push(PasskeyEntry {
+            label: "test key".into(),
+            credential_id: CRED.into(),
+            prf_salt: crypto::b64url(&[1; 32]),
+            recipient: Some(
+                crypto::passkey_identity(&PRF, CRED)
+                    .unwrap()
+                    .to_public()
+                    .to_string(),
+            ),
+            wrapped_private_key: None,
+            owner: None,
+            created: None,
+        });
+        let mut v = vault::Vault {
+            path: vault::absolute(&dir.path().join("secrets.agentpass.toml")).unwrap(),
+            file,
         };
-        vault::write_atomic(&dir.path().join("secrets.agentpass.toml"), &file).unwrap();
+        v.reseal_vault_key(&key).unwrap();
+        v.save().unwrap();
         Self {
             port: free_port(),
             key: key.expose().to_vec(),
@@ -77,6 +83,9 @@ impl Sandbox {
             .env("AGENTPASS_RUNTIME_DIR", self.dir.path().join("run"))
             .env("AGENTPASS_PORT", self.port.to_string())
             .env("AGENTPASS_FILE", self.vault())
+            // The daemon notes every vault it opens in the config dir; the
+            // real `known-vaults` would collect dead temp paths.
+            .env("XDG_CONFIG_HOME", self.dir.path().join("config"))
             .env_remove("XDG_SESSION_ID");
         c
     }

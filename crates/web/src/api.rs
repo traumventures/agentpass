@@ -1,7 +1,8 @@
 //! Calls to the daemon's JSON API.
 
 use agentpass_protocol::{
-    ApiError, EditOp, EditRequest, EditResult, FlowCompletion, FlowInfo, FlowResult, TOKEN_HEADER,
+    ApiError, EditOp, EditRequest, EditResult, FlowCompletion, FlowInfo, FlowResult, KnownVault,
+    OpenVault, OpenedVault, RevealRequest, RevealResult, TOKEN_HEADER,
 };
 use gloo_net::http::{Request, Response};
 
@@ -62,4 +63,62 @@ pub async fn edit(token: &str, ops: Vec<EditOp>) -> Result<EditResult, String> {
     resp.json()
         .await
         .map_err(|e| format!("Unexpected response: {e}"))
+}
+
+pub async fn reveal(
+    token: &str,
+    key: &str,
+    field: &str,
+    auth: crate::webauthn::PrfResult,
+    code: bool,
+) -> Result<RevealResult, String> {
+    let body = RevealRequest {
+        key: key.to_owned(),
+        field: field.to_owned(),
+        credential_id: auth.credential_id,
+        prf_output: auth.prf_output,
+        code,
+    };
+    let resp = Request::post("/api/reveal")
+        .header(TOKEN_HEADER, token)
+        .json(&body)
+        .map_err(|e| e.to_string())?
+        .send()
+        .await
+        .map_err(network)?;
+    if !resp.ok() {
+        return Err(error_of(resp).await);
+    }
+    resp.json()
+        .await
+        .map_err(|e| format!("Unexpected response: {e}"))
+}
+
+pub async fn vaults() -> Result<Vec<KnownVault>, String> {
+    let resp = Request::get("/api/vaults").send().await.map_err(network)?;
+    if !resp.ok() {
+        return Err(error_of(resp).await);
+    }
+    resp.json()
+        .await
+        .map_err(|e| format!("Unexpected response: {e}"))
+}
+
+pub async fn open_vault(path: &str) -> Result<String, String> {
+    let resp = Request::post("/api/vaults/open")
+        .json(&OpenVault {
+            path: path.to_owned(),
+        })
+        .map_err(|e| e.to_string())?
+        .send()
+        .await
+        .map_err(network)?;
+    if !resp.ok() {
+        return Err(error_of(resp).await);
+    }
+    let opened: OpenedVault = resp
+        .json()
+        .await
+        .map_err(|e| format!("Unexpected response: {e}"))?;
+    Ok(opened.token)
 }

@@ -246,6 +246,7 @@ mod tests {
         SecretSummary {
             key: key.into(),
             description: d.map(Into::into),
+            ..Default::default()
         }
     }
 
