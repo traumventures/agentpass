@@ -83,6 +83,9 @@ impl Sandbox {
             .env("AGENTPASS_RUNTIME_DIR", self.dir.path().join("run"))
             .env("AGENTPASS_PORT", self.port.to_string())
             .env("AGENTPASS_FILE", self.vault())
+            // The daemon notes every vault it opens in the config dir; the
+            // real `known-vaults` would collect dead temp paths.
+            .env("XDG_CONFIG_HOME", self.dir.path().join("config"))
             .env_remove("XDG_SESSION_ID");
         c
     }
