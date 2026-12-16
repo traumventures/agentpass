@@ -340,6 +340,9 @@ impl Client {
             .append(true)
             .open(dir.join("daemon.log"))?;
         let exe = std::env::current_exe().context("locating agentpass binary")?;
+        if let Some(c) = Self::spawn_in_own_unit(&exe, &dir) {
+            return Ok(c);
+        }
         let mut cmd = std::process::Command::new(exe);
         cmd.arg("daemon")
             .stdin(std::process::Stdio::null())
@@ -373,6 +376,44 @@ impl Client {
             std::thread::sleep(Duration::from_millis(25));
         }
         bail!("timed out waiting for the agentpass daemon to start")
+    }
+
+    /// Starts the daemon as the systemd user unit `agentpass-daemon` (Linux
+    /// with a user manager, default runtime dir). A daemon spawned directly
+    /// stays in the caller's cgroup despite setsid, so it dies with a
+    /// transient unit (an agent run, a browser bridge) and locks every vault
+    /// it held (Werk WRK-592). None: no systemd, fall back to spawning.
+    fn spawn_in_own_unit(exe: &Path, dir: &Path) -> Option<Self> {
+        if !cfg!(target_os = "linux")
+            || std::env::var_os("AGENTPASS_RUNTIME_DIR").is_some()
+            || std::env::var_os("XDG_RUNTIME_DIR").is_none()
+        {
+            return None;
+        }
+        let ok = std::process::Command::new("systemd-run")
+            .args(["--user", "--quiet", "--collect", "--unit=agentpass-daemon"])
+            .arg(format!(
+                "--property=StandardError=append:{}",
+                dir.join("daemon.log").display()
+            ))
+            .arg(exe)
+            .arg("daemon")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            return None;
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Some(c) = Self::existing() {
+                return Some(c);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        None
     }
 
     fn send(&self, req: &Request) -> Result<(UnixStream, Response)> {
