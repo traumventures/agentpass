@@ -779,9 +779,10 @@ fn edits_by_hand_wait_for_a_person_to_accept_them() {
     d.lock_all("test");
     assert!(unlock_paper(&d, &path, &stranger).is_err());
 
-    unlock(&d, &path, &prf, 900).unwrap();
+    // Accepting needs no unlock: the passkey of the confirmation opens the key.
     confirm(&d, &path, &prf, ConfirmAction::AcceptVault).unwrap();
     confirm(&d, &path, &prf, ConfirmAction::AcceptItems { keys: vec![] }).unwrap();
+    unlock(&d, &path, &prf, 900).unwrap();
     assert_eq!(verify(&d, &path), (true, vec![]));
 }
 
@@ -1063,4 +1064,50 @@ fn backup_copies_exports_commits_and_pushes() {
     let s = run();
     assert!(s.ok, "{s:?}");
     assert_eq!(count(), before);
+}
+
+#[test]
+fn backup_names_a_missing_paper_key_and_skips_an_empty_vault() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = daemon();
+    let prf = [42u8; 32];
+    for sub in ["empty", "full"] {
+        std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+    }
+    let empty = setup_vault(&d, &dir.path().join("empty"), &prf);
+    let full = setup_vault(&d, &dir.path().join("full"), &prf);
+    let mut v = Vault::load(&full).unwrap();
+    v.set_secret("TOKEN", b"s3cr3t", None).unwrap();
+    v.save().unwrap();
+
+    let backup = dir.path().join("backup");
+    let opts = crate::backup::BackupOptions {
+        dir: backup.clone(),
+        include: vec![],
+        export_every: Duration::from_secs(7 * 24 * 3600),
+    };
+    // As without a daemon: every export fails.
+    let no_daemon = |_: &Path, _: &Path| -> anyhow::Result<()> {
+        anyhow::bail!("the agentpass daemon is not running")
+    };
+    let s = crate::backup::run_backup_with(&opts, vec![empty.clone(), full.clone()], &no_daemon);
+    assert!(!s.ok, "{s:?}");
+    let (e, f) = (&s.vaults[0], &s.vaults[1]);
+    assert_eq!(e.items, Some(0));
+    assert!(e.error.is_none() && e.export.is_none(), "{e:?}");
+    assert!(
+        e.export_note.as_deref().unwrap().contains("no items"),
+        "{e:?}"
+    );
+    assert_eq!(f.items, Some(1));
+    let error = f.error.as_deref().unwrap();
+    assert!(
+        error.contains("no paper key") && error.contains("agentpass recovery add"),
+        "{error}"
+    );
+    assert!(!error.contains("unlocked"), "{error}");
+
+    // With only the empty vault, the backup is ok.
+    let s = crate::backup::run_backup_with(&opts, vec![empty], &no_daemon);
+    assert!(s.ok, "{s:?}");
 }
