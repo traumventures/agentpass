@@ -68,11 +68,105 @@ fn input_value(e: &InputEvent) -> String {
 }
 
 /// The token of the editor session, kept in this history entry so a reload
-/// stays signed in (the session itself expires in the daemon).
+/// stays signed in (the session itself expires in the daemon). The query
+/// (`?popup&site=…`) stays.
 fn keep_token(token: &str) {
-    if let Some(h) = web_sys::window().and_then(|w| w.history().ok()) {
-        let _ =
-            h.replace_state_with_url(&wasm_bindgen::JsValue::from_str(token), "", Some("/vault"));
+    let Some(w) = web_sys::window() else { return };
+    let search = w.location().search().unwrap_or_default();
+    if let Ok(h) = w.history() {
+        let _ = h.replace_state_with_url(
+            &wasm_bindgen::JsValue::from_str(token),
+            "",
+            Some(&format!("/vault{search}")),
+        );
+    }
+}
+
+/// Host of a URL or bare host, lowercase and without `www.`.
+fn host_of(url: &str) -> Option<String> {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let host = rest.split(['/', '?', '#']).next()?.rsplit('@').next()?;
+    let host = host.split(':').next()?.trim().to_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host).to_owned();
+    (!host.is_empty()).then_some(host)
+}
+
+/// Whether a login saved for `item` belongs on the page at `site` (both from
+/// [`host_of`]): the same host or one under the other, so a login for
+/// `google.com` shows on `accounts.google.com` and the other way round. Only
+/// for sorting the list; filling stays bound to the signed site (autofill).
+fn same_site(site: &str, item: &str) -> bool {
+    site == item || site.ends_with(&format!(".{item}")) || item.ends_with(&format!(".{site}"))
+}
+
+fn on_site(site: Option<&str>, s: &SecretSummary) -> bool {
+    match (site, s.url.as_deref().and_then(host_of)) {
+        (Some(site), Some(item)) => same_site(site, &item),
+        _ => false,
+    }
+}
+
+fn icon(name: &str) -> Html {
+    let paths = match name {
+        "eye" => html! { <>
+            <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z" />
+            <circle cx="12" cy="12" r="3" />
+        </> },
+        "eye-off" => html! { <>
+            <path d="M3 3l18 18" />
+            <path d="M10.6 5.1A10.8 10.8 0 0 1 12 5c6.5 0 10 7 10 7a17.6 17.6 0 0 1-3.2 4.2" />
+            <path d="M6.6 6.6C3.9 8.4 2 12 2 12s3.5 7 10 7a10 10 0 0 0 5.4-1.6" />
+            <path d="M9.9 9.9a3 3 0 0 0 4.2 4.2" />
+        </> },
+        _ => html! { <>
+            <rect x="9" y="9" width="12" height="12" rx="2" />
+            <path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1" />
+        </> },
+    };
+    html! {
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor"
+            stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            { paths }
+        </svg>
+    }
+}
+
+/// `?popup&site=<url>`: the compact view a browser shows over a page (Werk
+/// Desktop's password button), with the logins for that page first.
+#[derive(Clone, Default, PartialEq)]
+pub struct Popup {
+    pub on: bool,
+    pub site: Option<String>,
+}
+
+impl Popup {
+    pub fn from_location() -> Self {
+        let search = web_sys::window()
+            .and_then(|w| w.location().search().ok())
+            .unwrap_or_default();
+        let mut p = Popup::default();
+        for part in search.trim_start_matches('?').split('&') {
+            let (k, v) = part.split_once('=').unwrap_or((part, ""));
+            match k {
+                "popup" => p.on = true,
+                "site" => {
+                    p.site = js_sys::decode_uri_component(&v.replace('+', " "))
+                        .ok()
+                        .and_then(|s| s.as_string())
+                        .and_then(|s| host_of(&s))
+                }
+                _ => {}
+            }
+        }
+        p
+    }
+
+    /// Leaves the popup: Werk Desktop hides its layer when the page goes to
+    /// `about:blank`; a normal tab cannot be closed by script and just ends there.
+    pub fn close() {
+        if let Some(w) = web_sys::window() {
+            let _ = w.location().replace("about:blank");
+        }
     }
 }
 
@@ -118,6 +212,7 @@ pub fn generate(len: usize, symbols: bool) -> String {
 #[derive(Properties, PartialEq)]
 pub struct VaultPageProps {
     pub token: Option<String>,
+    pub popup: Popup,
 }
 
 #[derive(Clone, PartialEq)]
@@ -260,7 +355,7 @@ pub fn vault_page(props: &VaultPageProps) -> Html {
             }
         }
         Stage::Open(info, token) => html! {
-            <VaultView info={(**info).clone()} token={token.clone()} />
+            <VaultView info={(**info).clone()} token={token.clone()} popup={props.popup.clone()} />
         },
     }
 }
@@ -277,13 +372,20 @@ enum Sel {
 struct ViewProps {
     info: EditInfo,
     token: String,
+    popup: Popup,
 }
 
 #[function_component(VaultView)]
 fn vault_view(props: &ViewProps) -> Html {
     let vault = use_state(|| props.info.vault.clone());
     let query = use_state(String::new);
-    let sel = use_state(|| Sel::None);
+    let sel = {
+        let first = props.popup.site.as_deref().and_then(|site| {
+            let secrets = &props.info.vault.secrets;
+            secrets.iter().find(|s| on_site(Some(site), s)).map(|s| s.key.clone())
+        });
+        use_state(move || first.map_or(Sel::None, Sel::Item))
+    };
     let shown = use_state(BTreeMap::<String, (String, Option<u64>)>::new);
     let busy = use_state(|| None::<String>);
     let error = use_state(|| None::<String>);
@@ -397,7 +499,7 @@ fn vault_view(props: &ViewProps) -> Html {
         })
         .collect();
 
-    let list = items.iter().map(|s| {
+    let row = |s: &&SecretSummary| {
         let active = matches!(&*sel, Sel::Item(k) | Sel::Edit(k) if *k == s.key);
         let onclick = {
             let (select, key) = (select.clone(), s.key.clone());
@@ -415,12 +517,48 @@ fn vault_view(props: &ViewProps) -> Html {
                 <small class="muted">{ sub }</small>
             </button>
         }
-    });
+    };
+    let site = props.popup.site.as_deref();
+    let (here, rest): (Vec<&SecretSummary>, Vec<&SecretSummary>) =
+        items.into_iter().partition(|s| on_site(site, s));
+    let list = match site {
+        None => html! { <>{ for rest.iter().map(&row) }</> },
+        Some(host) => html! { <>
+            <div class="vault-group">{ "This site" }<span>{ host }</span></div>
+            if here.is_empty() { <p class="vault-empty muted">{ "Nothing saved for this site." }</p> }
+            { for here.iter().map(&row) }
+            if !rest.is_empty() { <div class="vault-group">{ "All items" }</div> }
+            { for rest.iter().map(&row) }
+        </> },
+    };
 
     let oninput = {
         let query = query.clone();
         Callback::from(move |e: InputEvent| query.set(input_value(&e)))
     };
+    let onkeydown = {
+        let query = query.clone();
+        Callback::from(move |e: KeyboardEvent| {
+            if e.key() == "Escape" && !query.is_empty() {
+                e.prevent_default();
+                e.stop_propagation();
+                query.set(String::new());
+            }
+        })
+    };
+    let copy_plain = {
+        let (error, notice) = (error.clone(), notice.clone());
+        Callback::from(move |(label, value): (String, String)| {
+            let (error, notice) = (error.clone(), notice.clone());
+            wasm_bindgen_futures::spawn_local(async move {
+                match copy(&value).await {
+                    Ok(()) => notice.set(Some(format!("{label} copied."))),
+                    Err(e) => error.set(Some(e)),
+                }
+            });
+        })
+    };
+    let popup = props.popup.on;
     let onnew = {
         let select = select.clone();
         Callback::from(move |_: MouseEvent| select.emit(Sel::New))
@@ -428,7 +566,9 @@ fn vault_view(props: &ViewProps) -> Html {
 
     let find = |k: &str| vault.secrets.iter().find(|s| s.key == k).cloned();
     let detail = match &*sel {
-        Sel::None => html! { <p class="muted">{ "Choose an item or create a new one." }</p> },
+        Sel::None => html! {
+            <p class="muted">{ if popup { "Choose an item." } else { "Choose an item or create a new one." } }</p>
+        },
         Sel::New => html! {
             <ItemForm existing={None::<SecretSummary>} on_save={save.clone()} on_cancel={select.reform(|_| Sel::None)} />
         },
@@ -442,7 +582,7 @@ fn vault_view(props: &ViewProps) -> Html {
         Sel::Item(k) => match find(k) {
             Some(s) => html! {
                 <ItemDetail item={s} shown={(*shown).clone()} busy={(*busy).clone()}
-                    reveal={reveal.clone()} hide={hide.clone()}
+                    reveal={reveal.clone()} hide={hide.clone()} {popup} copy_plain={copy_plain.clone()}
                     on_edit={ { let k = k.clone(); select.reform(move |_| Sel::Edit(k.clone())) } }
                     on_delete={ { let (save, k) = (save.clone(), k.clone());
                         Callback::from(move |_| save.emit((vec![EditOp::Delete { key: k.clone() }], Sel::None))) } } />
@@ -452,14 +592,15 @@ fn vault_view(props: &ViewProps) -> Html {
     };
 
     html! {
-        <div class="vault-app">
+        <div class={classes!("vault-app", popup.then_some("popup"))}>
             <aside class="vault-side">
                 <div class="vault-head">
                     <strong>{ &vault.name }</strong>
-                    <button class="primary small" onclick={onnew}>{ "New" }</button>
+                    if !popup { <button class="primary small" onclick={onnew}>{ "New" }</button> }
                 </div>
-                <input class="vault-search" type="search" placeholder="Search" value={(*query).clone()} {oninput} />
-                <div class="vault-items">{ for list }</div>
+                <input class="vault-search" type="search" placeholder="Search" value={(*query).clone()}
+                    {oninput} {onkeydown} autofocus={popup} />
+                <div class="vault-items">{ list }</div>
             </aside>
             <section class="vault-detail">
                 if let Some(e) = &*error { <p class="error" role="alert">{ e }</p> }
@@ -479,16 +620,32 @@ struct DetailProps {
     hide: Callback<String>,
     on_edit: Callback<()>,
     on_delete: Callback<()>,
+    popup: bool,
+    copy_plain: Callback<(String, String)>,
 }
 
 #[function_component(ItemDetail)]
 fn item_detail(p: &DetailProps) -> Html {
     let s = &p.item;
     let confirm_delete = use_state(|| false);
-    let plain = |label: &str, value: Option<&String>| match value {
-        Some(v) if !v.is_empty() => html! {
-            <div class="vf"><span class="muted">{ label }</span><span class="vf-value">{ v }</span></div>
-        },
+    let plain = |label: &str, value: Option<&String>, copyable: bool| match value {
+        Some(v) if !v.is_empty() => {
+            let onclick = {
+                let (c, label, v) = (p.copy_plain.clone(), label.to_owned(), v.clone());
+                Callback::from(move |_: MouseEvent| c.emit((label.clone(), v.clone())))
+            };
+            html! {
+                <div class="vf">
+                    <span class="muted">{ label }</span>
+                    <span class="vf-value">{ v }</span>
+                    <span class="vf-actions">
+                        if copyable {
+                            <button class="icon-btn" title="Copy" aria-label={format!("Copy {label}")} {onclick}>{ icon("copy") }</button>
+                        }
+                    </span>
+                </div>
+            }
+        }
         _ => html! {},
     };
     let fields = s.fields.iter().map(|f| {
@@ -509,7 +666,7 @@ fn item_detail(p: &DetailProps) -> Html {
         let label = field_label(f);
         html! {
             <div class="vf">
-                <span class="muted">{ label }</span>
+                <span class="muted">{ label.clone() }</span>
                 <span class={classes!("vf-value", "secret", value.is_none().then_some("masked"))}>
                     { match value {
                         Some((v, Some(secs))) => format!("{v} · {secs}s"),
@@ -520,13 +677,15 @@ fn item_detail(p: &DetailProps) -> Html {
                 </span>
                 <span class="vf-actions">
                     if value.is_some() {
-                        <button class="btn ghost" onclick={hide}>{ "Hide" }</button>
+                        <button class="icon-btn" title="Hide" aria-label={format!("Hide {label}")} onclick={hide}>{ icon("eye-off") }</button>
                     } else {
-                        <button class="btn ghost" onclick={show} disabled={p.busy.is_some()}>
-                            { if f == "totp" { "Show code" } else { "Show" } }
+                        <button class="icon-btn" title={if f == "totp" { "Show code" } else { "Show" }}
+                            aria-label={format!("Show {label}")} onclick={show} disabled={p.busy.is_some()}>
+                            { icon("eye") }
                         </button>
                     }
-                    <button class="btn ghost" onclick={copy_it} disabled={p.busy.is_some()}>{ "Copy" }</button>
+                    <button class="icon-btn" title="Copy" aria-label={format!("Copy {label}")}
+                        onclick={copy_it} disabled={p.busy.is_some()}>{ icon("copy") }</button>
                 </span>
             </div>
         }
@@ -548,17 +707,19 @@ fn item_detail(p: &DetailProps) -> Html {
                     <span class="kind">{ kind_label(kind_of(s)) }</span>
                     <h2>{ &s.key }</h2>
                 </div>
-                <span class="actions">
-                    <button class="btn" onclick={p.on_edit.reform(|_| ())}>{ "Edit" }</button>
-                    <button class="btn danger" onclick={ondelete}>
-                        { if *confirm_delete { "Really delete" } else { "Delete" } }
-                    </button>
-                </span>
+                if !p.popup {
+                    <span class="actions">
+                        <button class="btn" onclick={p.on_edit.reform(|_| ())}>{ "Edit" }</button>
+                        <button class="btn danger" onclick={ondelete}>
+                            { if *confirm_delete { "Really delete" } else { "Delete" } }
+                        </button>
+                    </span>
+                }
             </div>
-            { plain("URL", s.url.as_ref()) }
-            { plain("Username", s.username.as_ref()) }
-            { plain("Description", s.description.as_ref()) }
-            if !s.labels.is_empty() { { plain("Labels", Some(&s.labels.join(", "))) } }
+            { plain("Username", s.username.as_ref(), true) }
+            { plain("URL", s.url.as_ref(), false) }
+            { plain("Description", s.description.as_ref(), false) }
+            if !s.labels.is_empty() { { plain("Labels", Some(&s.labels.join(", ")), false) } }
             { for fields }
             <p class="hint muted">
                 { match s.agents.as_deref() {

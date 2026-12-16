@@ -32,7 +32,8 @@ enum Phase {
 /// links opened one after another in the same tab each keep their own token.
 fn take_token() -> Option<String> {
     let window = web_sys::window()?;
-    let path = window.location().pathname().unwrap_or_default();
+    let path = window.location().pathname().unwrap_or_default()
+        + &window.location().search().unwrap_or_default();
     let history = window.history().ok();
     let hash = window.location().hash().ok().unwrap_or_default();
     let fresh = hash.trim_start_matches('#').to_owned();
@@ -410,6 +411,40 @@ fn confirm(props: &ConfirmProps) -> Html {
 #[function_component(VaultRoot)]
 fn vault_root() -> Html {
     let token = use_state(take_token);
+    let popup = use_state(vault::Popup::from_location);
+    let on = popup.on;
+    use_effect_with((), move |_| {
+        if on {
+            // Esc anywhere leaves the popup (the search field keeps it while it has text).
+            let on_key = wasm_bindgen::closure::Closure::<dyn Fn(web_sys::KeyboardEvent)>::new(
+                |e: web_sys::KeyboardEvent| {
+                    if e.key() == "Escape" && !e.default_prevented() {
+                        vault::Popup::close();
+                    }
+                },
+            );
+            if let Some(w) = web_sys::window() {
+                let _ = w.add_event_listener_with_callback(
+                    "keydown",
+                    wasm_bindgen::JsCast::unchecked_ref(on_key.as_ref()),
+                );
+            }
+            on_key.forget();
+            if let Some(root) = web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|d| d.document_element())
+            {
+                root.set_class_name("popup");
+            }
+        }
+    });
+    if on {
+        return html! {
+            <main class="vault-main popup">
+                <vault::VaultPage token={(*token).clone()} popup={(*popup).clone()} />
+            </main>
+        };
+    }
     html! {
         <main class="vault-main">
             <header class="brand">
@@ -418,7 +453,7 @@ fn vault_root() -> Html {
                 <span>{ "· vault" }</span>
             </header>
             <section class="card">
-                <vault::VaultPage token={(*token).clone()} />
+                <vault::VaultPage token={(*token).clone()} popup={(*popup).clone()} />
             </section>
             <footer class="muted">
                 { "served by your local agentpass daemon · values are decrypted only there, one passkey touch at a time" }
