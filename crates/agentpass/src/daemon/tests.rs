@@ -74,9 +74,41 @@ fn get(d: &Daemon, path: &Path, key: &str) -> Result<Vec<u8>, Fail> {
         vault_path: path.to_owned(),
         key: key.into(),
         field: None,
-        interactive: false,
+        grant: None,
     })
     .map(|(_, s)| s.unwrap().as_slice().to_vec())
+}
+
+fn get_granted(d: &Daemon, path: &Path, key: &str, grant: &str) -> Result<Vec<u8>, Fail> {
+    d.handle(Request::Get {
+        vault_path: path.to_owned(),
+        key: key.into(),
+        field: None,
+        grant: Some(grant.into()),
+    })
+    .map(|(_, s)| s.unwrap().as_slice().to_vec())
+}
+
+/// A person confirms `action` with the passkey in the browser. Returns the
+/// flow id, the grant for actions that hand one out.
+fn confirm(d: &Daemon, path: &Path, prf: &[u8; 32], action: ConfirmAction) -> Result<String, Fail> {
+    let (resp, _) = d.handle(Request::Confirm {
+        vault_path: path.to_owned(),
+        action,
+    })?;
+    let (flow_id, token) = token_of(&resp);
+    let proto::FlowInfo::Confirm(info) = d.flow_info(&token).unwrap() else {
+        panic!("expected a confirmation")
+    };
+    assert!(!info.action.is_empty());
+    d.complete_flow(
+        &token,
+        FlowCompletion::Confirmed {
+            credential_id: CRED.into(),
+            prf_output: crypto::b64url(prf),
+        },
+    )?;
+    Ok(flow_id)
 }
 
 #[test]
@@ -199,20 +231,40 @@ fn enroll_adds_a_second_passkey_that_unlocks() {
     let d = daemon();
     let prf = [5u8; 32];
     let path = setup_vault(&d, dir.path(), &prf);
+    // Unlocked or not, a new passkey needs an enrolled one to confirm it:
+    // otherwise an agent could register a virtual authenticator.
+    unlock(&d, &path, &prf, 900).unwrap();
     let e = d
         .handle(Request::Enroll {
             vault_path: path.clone(),
             label: None,
+            grant: None,
         })
         .unwrap_err();
-    assert_eq!(e.code, ErrorCode::Locked);
-    unlock(&d, &path, &prf, 900).unwrap();
+    assert_eq!(e.code, ErrorCode::Declined);
+    d.lock_all("test");
+    assert_eq!(
+        confirm(&d, &path, &[1u8; 32], ConfirmAction::Enroll)
+            .unwrap_err()
+            .code,
+        ErrorCode::Invalid
+    );
+    let grant = confirm(&d, &path, &prf, ConfirmAction::Enroll).unwrap();
     let (resp, _) = d
         .handle(Request::Enroll {
             vault_path: path.clone(),
             label: Some("Backup".into()),
+            grant: Some(grant.clone()),
         })
         .unwrap();
+    let e = d
+        .handle(Request::Enroll {
+            vault_path: path.clone(),
+            label: None,
+            grant: Some(grant),
+        })
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Declined, "a grant enrolls once");
     let (_, token) = token_of(&resp);
     let proto::FlowInfo::Enroll(info) = d.flow_info(&token).unwrap() else {
         panic!()
@@ -366,13 +418,17 @@ fn unlocking_a_version_1_vault_upgrades_it_in_place() {
     assert_eq!(get(&d2, &path, "API_TOKEN").unwrap(), b"tok");
 }
 
-fn add_paper_key(d: &Daemon, path: &Path, label: &str) -> age::x25519::Identity {
+fn add_paper_key(d: &Daemon, path: &Path, prf: &[u8; 32], label: &str) -> age::x25519::Identity {
     let id = age::x25519::Identity::generate();
-    d.handle(Request::AddRecovery {
-        vault_path: path.to_owned(),
-        label: label.into(),
-        recipient: id.to_public().to_string(),
-    })
+    confirm(
+        d,
+        path,
+        prf,
+        ConfirmAction::AddRecovery {
+            label: label.into(),
+            recipient: id.to_public().to_string(),
+        },
+    )
     .unwrap();
     id
 }
@@ -405,7 +461,7 @@ fn a_paper_key_unlocks_and_removing_it_rotates_the_vault_key() {
     v.save().unwrap();
 
     unlock(&d, &path, &prf, 900).unwrap();
-    let paper = add_paper_key(&d, &path, "Safe");
+    let paper = add_paper_key(&d, &path, &prf, "Safe");
     assert_eq!(Vault::load(&path).unwrap().file.recovery[0].label, "Safe");
     let before = std::fs::read_to_string(&path).unwrap();
 
@@ -418,11 +474,15 @@ fn a_paper_key_unlocks_and_removing_it_rotates_the_vault_key() {
     unlock_paper(&d2, &path, &paper).unwrap();
     assert_eq!(get(&d2, &path, "TOKEN").unwrap(), b"s3cr3t");
 
-    d.handle(Request::RemoveKey {
-        vault_path: path.clone(),
-        passkey: None,
-        recovery: Some("Safe".into()),
-    })
+    confirm(
+        &d,
+        &path,
+        &prf,
+        ConfirmAction::RemoveKey {
+            passkey: None,
+            recovery: Some("Safe".into()),
+        },
+    )
     .unwrap();
     let after = std::fs::read_to_string(&path).unwrap();
     assert_ne!(before, after);
@@ -441,22 +501,13 @@ fn removing_the_last_way_in_is_refused_and_names_must_be_unique() {
     let d = daemon();
     let prf = [42u8; 32];
     let path = setup_vault(&d, dir.path(), &prf);
-    unlock(&d, &path, &prf, 900).unwrap();
-    let e = d
-        .handle(Request::RemoveKey {
-            vault_path: path.clone(),
-            passkey: Some("YubiKey".into()),
-            recovery: None,
-        })
-        .unwrap_err();
+    let remove = |name: &str| ConfirmAction::RemoveKey {
+        passkey: Some(name.into()),
+        recovery: None,
+    };
+    let e = confirm(&d, &path, &prf, remove("YubiKey")).unwrap_err();
     assert_eq!(e.code, ErrorCode::Invalid, "{}", e.message);
-    let e = d
-        .handle(Request::RemoveKey {
-            vault_path: path.clone(),
-            passkey: Some("Nope".into()),
-            recovery: None,
-        })
-        .unwrap_err();
+    let e = confirm(&d, &path, &prf, remove("Nope")).unwrap_err();
     assert_eq!(e.code, ErrorCode::NotFound);
     assert!(Vault::load(&path).unwrap().file.passkeys.len() == 1);
 
@@ -487,13 +538,12 @@ fn removing_the_last_way_in_is_refused_and_names_must_be_unique() {
 }
 
 #[test]
-fn items_closed_to_agents_need_an_interactive_get() {
+fn items_closed_to_agents_open_only_with_a_passkey_confirmation() {
     let dir = tempfile::tempdir().unwrap();
     let d = daemon();
     let prf = [42u8; 32];
     let path = setup_vault(&d, dir.path(), &prf);
     let mut v = Vault::load(&path).unwrap();
-    v.set_field("visa", "number", b"4111").unwrap();
     v.set_meta(
         "visa",
         vault::ItemMeta {
@@ -502,20 +552,162 @@ fn items_closed_to_agents_need_an_interactive_get() {
         },
     )
     .unwrap();
+    v.set_field("visa", "number", b"4111").unwrap();
+    v.set_secret("TOKEN", b"tok", None).unwrap();
     v.save().unwrap();
     unlock(&d, &path, &prf, 900).unwrap();
-
     assert_eq!(
         get(&d, &path, "visa").unwrap_err().code,
         ErrorCode::Declined
     );
-    let (_, s) = d
-        .handle(Request::Get {
+
+    // Editing the file to open the item changes nothing: the access is
+    // sealed into the value.
+    let mut v = Vault::load(&path).unwrap();
+    v.file.secrets.get_mut("visa").unwrap().agents = Some(vault::AgentAccess::Use);
+    v.save().unwrap();
+    assert_eq!(
+        get(&d, &path, "visa").unwrap_err().code,
+        ErrorCode::Declined
+    );
+    // Neither does a grant for another item, or a made-up one.
+    let other = confirm(
+        &d,
+        &path,
+        &prf,
+        ConfirmAction::Reveal {
+            key: "TOKEN".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        get_granted(&d, &path, "visa", &other).unwrap_err().code,
+        ErrorCode::Declined
+    );
+    assert_eq!(
+        get_granted(&d, &path, "visa", "made-up").unwrap_err().code,
+        ErrorCode::Declined
+    );
+
+    // A confirmed reveal hands it out for a while, also while locked.
+    let grant = confirm(
+        &d,
+        &path,
+        &prf,
+        ConfirmAction::Reveal { key: "visa".into() },
+    )
+    .unwrap();
+    assert_eq!(get_granted(&d, &path, "visa", &grant).unwrap(), b"4111");
+    assert_eq!(get_granted(&d, &path, "visa", &grant).unwrap(), b"4111");
+    d.lock_all("test");
+    assert!(
+        get_granted(&d, &path, "visa", &grant).is_err(),
+        "lock ends grants"
+    );
+    let grant = confirm(
+        &d,
+        &path,
+        &prf,
+        ConfirmAction::Reveal { key: "visa".into() },
+    )
+    .unwrap();
+    assert_eq!(get_granted(&d, &path, "visa", &grant).unwrap(), b"4111");
+    for g in d.lock_state().grants.values_mut() {
+        g.expires = Instant::now();
+    }
+    d.reap();
+    assert!(
+        get_granted(&d, &path, "visa", &grant).is_err(),
+        "grants expire"
+    );
+
+    // An export grant covers every item.
+    let export = confirm(&d, &path, &prf, ConfirmAction::Export).unwrap();
+    assert_eq!(get_granted(&d, &path, "visa", &export).unwrap(), b"4111");
+    assert_eq!(get_granted(&d, &path, "TOKEN", &export).unwrap(), b"tok");
+
+    // Opening the item for agents takes a confirmation, which reseals it.
+    confirm(
+        &d,
+        &path,
+        &prf,
+        ConfirmAction::OpenItem { key: "visa".into() },
+    )
+    .unwrap();
+    unlock(&d, &path, &prf, 900).unwrap();
+    assert_eq!(get(&d, &path, "visa").unwrap(), b"4111");
+    assert_eq!(
+        Vault::load(&path).unwrap().file.secrets["visa"].agents,
+        Some(vault::AgentAccess::Use)
+    );
+}
+
+#[test]
+fn closing_an_item_holds_and_a_declined_confirmation_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = daemon();
+    let prf = [42u8; 32];
+    let path = setup_vault(&d, dir.path(), &prf);
+    let mut v = Vault::load(&path).unwrap();
+    v.set_secret("TOKEN", b"tok", None).unwrap();
+    v.set_meta(
+        "TOKEN",
+        vault::ItemMeta {
+            agents: Some(vault::AgentAccess::None),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    v.save().unwrap();
+    unlock(&d, &path, &prf, 900).unwrap();
+    assert_eq!(
+        get(&d, &path, "TOKEN").unwrap_err().code,
+        ErrorCode::Declined
+    );
+    // Unlocking resealed it closed, so declaring it open again does not help.
+    let mut v = Vault::load(&path).unwrap();
+    v.file.secrets.get_mut("TOKEN").unwrap().agents = None;
+    v.save().unwrap();
+    assert_eq!(
+        get(&d, &path, "TOKEN").unwrap_err().code,
+        ErrorCode::Declined
+    );
+
+    let (resp, _) = d
+        .handle(Request::Confirm {
             vault_path: path.clone(),
-            key: "visa".into(),
-            field: Some("number".into()),
-            interactive: true,
+            action: ConfirmAction::VaultInfo {
+                scope: Some(vault::Scope::Private),
+                owners: vec!["leonard".into()],
+            },
         })
         .unwrap();
-    assert_eq!(s.unwrap().as_slice(), b"4111");
+    let (flow_id, token) = token_of(&resp);
+    assert_eq!(
+        d.complete_flow(&token, FlowCompletion::Declined)
+            .unwrap_err()
+            .code,
+        ErrorCode::Declined
+    );
+    let (resp, _) = d.handle(Request::FlowStatus { flow_id }).unwrap();
+    assert!(matches!(
+        resp,
+        Response::FlowState {
+            state: FlowState::Failed { .. }
+        }
+    ));
+    assert!(Vault::load(&path).unwrap().file.owners.is_empty());
+    confirm(
+        &d,
+        &path,
+        &prf,
+        ConfirmAction::VaultInfo {
+            scope: Some(vault::Scope::Private),
+            owners: vec!["leonard".into()],
+        },
+    )
+    .unwrap();
+    let v = Vault::load(&path).unwrap();
+    assert_eq!(v.file.owners, vec!["leonard".to_owned()]);
+    assert_eq!(v.file.scope, Some(vault::Scope::Private));
 }

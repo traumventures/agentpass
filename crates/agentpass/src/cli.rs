@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 
-use crate::ipc::{Client, DaemonError, ErrorCode, FlowState, Request, Response, VaultStatus};
+use crate::ipc::{
+    Client, ConfirmAction, DaemonError, ErrorCode, FlowState, Request, Response, VaultStatus,
+};
 use crate::secmem::{self, SecureBuf};
 use crate::vault::{self, Vault};
 
@@ -329,7 +331,7 @@ enum Command {
 
 #[derive(Subcommand)]
 enum PasskeyCommand {
-    /// Register another passkey (vault must be unlocked).
+    /// Register another passkey. An enrolled passkey confirms it first.
     Add {
         #[arg(long)]
         label: Option<String>,
@@ -339,7 +341,7 @@ enum PasskeyCommand {
     /// List enrolled passkeys.
     #[command(alias = "ls")]
     List,
-    /// Remove a passkey by label or credential id (vault must be unlocked).
+    /// Remove a passkey by label or credential id, confirmed with a passkey.
     /// Rotates the vault key so the removed passkey cannot unlock it again.
     #[command(alias = "rm")]
     Remove { passkey: String },
@@ -347,7 +349,7 @@ enum PasskeyCommand {
 
 #[derive(Subcommand)]
 enum RecoveryCommand {
-    /// Create a paper key (vault must be unlocked). It is shown once on the
+    /// Create a paper key, confirmed with a passkey. It is shown once on the
     /// terminal to write down; the vault stores only its public half.
     Add {
         #[arg(long)]
@@ -356,7 +358,7 @@ enum RecoveryCommand {
     /// List paper keys.
     #[command(alias = "ls")]
     List,
-    /// Remove a paper key by label (vault must be unlocked). Rotates the
+    /// Remove a paper key by label, confirmed with a passkey. Rotates the
     /// vault key so the removed paper key cannot unlock it again.
     #[command(alias = "rm")]
     Remove { label: String },
@@ -628,10 +630,17 @@ fn run(cli: Cli) -> Result<i32> {
         }
         Command::Passkey(PasskeyCommand::Add { label, browser }) => {
             let v = locate(vault_arg)?;
-            let client = Client::existing().ok_or_else(|| locked(&v))?;
+            let client = Client::connect_or_spawn()?;
+            let grant = confirm_in_browser(
+                &client,
+                &v,
+                ConfirmAction::Enroll,
+                "confirm with an enrolled passkey",
+            )?;
             let resp = client.request(&Request::Enroll {
                 vault_path: v.path.clone(),
                 label,
+                grant: Some(grant),
             })?;
             browser_flow(&client, resp, &browser, "register an additional passkey").map(|_| EXIT_OK)
         }
@@ -649,12 +658,16 @@ fn run(cli: Cli) -> Result<i32> {
         }
         Command::Passkey(PasskeyCommand::Remove { passkey }) => {
             let v = locate(vault_arg)?;
-            let client = Client::existing().ok_or_else(|| locked(&v))?;
-            client.request(&Request::RemoveKey {
-                vault_path: v.path.clone(),
-                passkey: Some(passkey.clone()),
-                recovery: None,
-            })?;
+            let client = Client::connect_or_spawn()?;
+            confirm_in_browser(
+                &client,
+                &v,
+                ConfirmAction::RemoveKey {
+                    passkey: Some(passkey.clone()),
+                    recovery: None,
+                },
+                "confirm removing the passkey",
+            )?;
             eprintln!(
                         "Removed passkey {passkey:?} and rotated the vault key. Older copies of the vault file (backups, git history) still open with it."
                     );
@@ -676,12 +689,16 @@ fn run(cli: Cli) -> Result<i32> {
         }
         Command::Recovery(RecoveryCommand::Remove { label }) => {
             let v = locate(vault_arg)?;
-            let client = Client::existing().ok_or_else(|| locked(&v))?;
-            client.request(&Request::RemoveKey {
-                vault_path: v.path.clone(),
-                passkey: None,
-                recovery: Some(label.clone()),
-            })?;
+            let client = Client::connect_or_spawn()?;
+            confirm_in_browser(
+                &client,
+                &v,
+                ConfirmAction::RemoveKey {
+                    passkey: None,
+                    recovery: Some(label.clone()),
+                },
+                "confirm removing the paper key",
+            )?;
             eprintln!("Removed paper key {label:?} and rotated the vault key.");
             Ok(EXIT_OK)
         }
@@ -717,15 +734,39 @@ fn run(cli: Cli) -> Result<i32> {
             let path = vault::locate(vault_arg)?;
             let _guard = vault::lock_for_update(&path)?;
             let mut v = Vault::load(&path)?;
-            let created = !v.file.secrets.contains_key(&key);
+            let before = v.file.secrets.get(&key).cloned();
             v.set_meta(&key, meta)
                 .map_err(|e| exit(EXIT_USAGE, format!("{e:#}")))?;
+            // Opening values to agents is a person's decision: the access is
+            // sealed into every value, and only the daemon reseals it once
+            // someone confirmed with a passkey. Closing them needs no proof.
+            let opens = before.as_ref().is_some_and(|b| {
+                b.agent_access() == vault::AgentAccess::None && !b.fields.is_empty()
+            }) && v.file.secrets[&key].agent_access() == vault::AgentAccess::Use;
+            if opens {
+                v.file.secrets.get_mut(&key).expect("just set").agents =
+                    Some(vault::AgentAccess::None);
+            }
             v.save()?;
+            drop(_guard);
             eprintln!(
                 "{} {key} in vault {}",
-                if created { "Created" } else { "Updated" },
+                if before.is_none() {
+                    "Created"
+                } else {
+                    "Updated"
+                },
                 v.name()
             );
+            if opens {
+                let client = Client::connect_or_spawn()?;
+                confirm_in_browser(
+                    &client,
+                    &v,
+                    ConfirmAction::OpenItem { key: key.clone() },
+                    "confirm that agents may use it",
+                )?;
+            }
             Ok(EXIT_OK)
         }
         Command::Export { keepass, force } => {
@@ -1097,9 +1138,24 @@ fn run(cli: Cli) -> Result<i32> {
                 (None, true) => Some("totp"),
                 (f, _) => f,
             };
-            // Items closed to agents open only for a person at a terminal.
-            let interactive = tty && std::io::stdin().is_terminal();
-            let value = client.get_field(&v.path, &key, field, interactive)?;
+            // Items closed to agents open only after a person confirmed it
+            // with a passkey; a terminal alone proves nothing.
+            let value = match client.get_field(&v.path, &key, field, None) {
+                Err(e)
+                    if reveal
+                        && e.downcast_ref::<DaemonError>()
+                            .is_some_and(|d| d.code == ErrorCode::Declined) =>
+                {
+                    let grant = confirm_in_browser(
+                        &client,
+                        &v,
+                        ConfirmAction::Reveal { key: key.clone() },
+                        "confirm showing it",
+                    )?;
+                    client.get_field(&v.path, &key, field, Some(&grant))?
+                }
+                r => r?,
+            };
             let mut out = stdout.lock();
             if totp {
                 let now = std::time::SystemTime::now()
@@ -1244,36 +1300,42 @@ fn run(cli: Cli) -> Result<i32> {
                 println!("{}", Vault::load(&path)?.name());
                 return Ok(EXIT_OK);
             }
-            let _guard = vault::lock_for_update(&path)?;
-            let mut v = Vault::load(&path)?;
-            if let Some(n) = new_name {
-                v.file.name =
-                    vault::validate_vault_name(&n).map_err(|e| exit(EXIT_USAGE, e.to_string()))?;
-                eprintln!("Renamed vault to \"{}\"", v.file.name);
+            let owners: Vec<String> = owners
+                .iter()
+                .map(|o| o.trim().to_owned())
+                .filter(|o| !o.is_empty())
+                .collect();
+            if owners
+                .iter()
+                .any(|o| o.chars().count() > 64 || o.chars().any(char::is_control))
+            {
+                return Err(exit(
+                    EXIT_USAGE,
+                    "owners: at most 64 printable characters each",
+                ));
             }
-            if let Some(s) = scope {
-                v.file.scope = Some(s);
-                eprintln!("Scope: {}", s.as_str());
-            }
-            if !owners.is_empty() {
-                let owners: Vec<String> = owners
-                    .iter()
-                    .map(|o| o.trim().to_owned())
-                    .filter(|o| !o.is_empty())
-                    .collect();
-                if owners
-                    .iter()
-                    .any(|o| o.chars().count() > 64 || o.chars().any(char::is_control))
-                {
-                    return Err(exit(
-                        EXIT_USAGE,
-                        "owners: at most 64 printable characters each",
-                    ));
+            let v = {
+                let _guard = vault::lock_for_update(&path)?;
+                let mut v = Vault::load(&path)?;
+                if let Some(n) = new_name {
+                    v.file.name = vault::validate_vault_name(&n)
+                        .map_err(|e| exit(EXIT_USAGE, e.to_string()))?;
+                    v.save()?;
+                    eprintln!("Renamed vault to \"{}\"", v.file.name);
                 }
-                eprintln!("Owners: {}", owners.join(", "));
-                v.file.owners = owners;
+                v
+            };
+            // Who a vault belongs to decides who agents act for, so only a
+            // person with a passkey changes it.
+            if scope.is_some() || !owners.is_empty() {
+                let client = Client::connect_or_spawn()?;
+                confirm_in_browser(
+                    &client,
+                    &v,
+                    ConfirmAction::VaultInfo { scope, owners },
+                    "confirm the new scope and owners",
+                )?;
             }
-            v.save()?;
             Ok(EXIT_OK)
         }
         Command::Skill => {
@@ -1409,6 +1471,32 @@ fn browser_flow(
     wait_flow(client, &flow_id, timeout)
 }
 
+/// Asks a person to confirm `action` with an enrolled passkey in the browser
+/// and waits for it. Returns the flow id, which is the grant for actions that
+/// hand one out (reveal, export, enroll; valid for five minutes).
+fn confirm_in_browser(
+    client: &Client,
+    v: &Vault,
+    action: ConfirmAction,
+    what: &str,
+) -> Result<String> {
+    let resp = client.request(&Request::Confirm {
+        vault_path: v.path.clone(),
+        action,
+    })?;
+    let Response::FlowStarted { flow_id, .. } = &resp else {
+        bail!("unexpected daemon response");
+    };
+    let flow_id = flow_id.clone();
+    let browser = BrowserArgs {
+        open: std::io::stderr().is_terminal(),
+        wait: true,
+        timeout: "15m".to_owned(),
+    };
+    browser_flow(client, resp, &browser, what)?;
+    Ok(flow_id)
+}
+
 /// Polls a browser flow until it finishes. Returns its detail.
 fn wait_flow(client: &Client, flow_id: &str, timeout: Duration) -> Result<Option<String>> {
     let deadline = (!timeout.is_zero()).then(|| Instant::now() + timeout);
@@ -1447,10 +1535,7 @@ fn add_paper_key(v: &Vault, label: Option<String>) -> Result<i32> {
             "a paper key is shown once on the terminal; run this yourself, not from a script or an agent",
         ));
     }
-    let client = Client::existing().ok_or_else(|| locked(v))?;
-    if status_of(&client, v)?.is_none() {
-        return Err(locked(v));
-    }
+    let client = Client::connect_or_spawn()?;
     let label = label.unwrap_or_else(|| format!("paper key {}", v.file.recovery.len() + 1));
     let identity = age::x25519::Identity::generate();
     let recipient = identity.to_public().to_string();
@@ -1479,11 +1564,15 @@ fn add_paper_key(v: &Vault, label: Option<String>) -> Result<i32> {
         eprintln!("Nothing stored; that paper key is discarded.");
         return Ok(EXIT_ERROR);
     }
-    client.request(&Request::AddRecovery {
-        vault_path: v.path.clone(),
-        label: label.clone(),
-        recipient,
-    })?;
+    confirm_in_browser(
+        &client,
+        v,
+        ConfirmAction::AddRecovery {
+            label: label.clone(),
+            recipient,
+        },
+        "confirm adding the paper key",
+    )?;
     eprintln!(
         "Added paper key \"{label}\". Try it once: `agentpass lock && agentpass unlock --paper-key`."
     );
@@ -1539,10 +1628,6 @@ fn export_keepass(v: &Vault, file: &Path, force: bool) -> Result<i32> {
         ));
     }
     secmem::harden_client();
-    let client = Client::existing().ok_or_else(|| locked(v))?;
-    if status_of(&client, v)?.is_none() {
-        return Err(locked(v));
-    }
     let password = zeroize::Zeroizing::new(
         dialoguer::Password::new()
             .with_prompt("New password for the KeePass file")
@@ -1552,6 +1637,13 @@ fn export_keepass(v: &Vault, file: &Path, force: bool) -> Result<i32> {
     if password.chars().count() < 12 {
         return Err(exit(EXIT_USAGE, "use a password of at least 12 characters"));
     }
+    let client = Client::connect_or_spawn()?;
+    let grant = confirm_in_browser(
+        &client,
+        v,
+        ConfirmAction::Export,
+        "confirm exporting every value",
+    )?;
     let mut db = keepass::Database::new();
     {
         let mut root = db.root_mut();
@@ -1568,7 +1660,7 @@ fn export_keepass(v: &Vault, file: &Path, force: bool) -> Result<i32> {
             entry.tags = item.labels.clone();
             let mut notes = zeroize::Zeroizing::new(item.description.clone().unwrap_or_default());
             for field in item.fields.keys() {
-                let value = client.get_field(&v.path, key, Some(field), true)?;
+                let value = client.get_field(&v.path, key, Some(field), Some(&grant))?;
                 let text = zeroize::Zeroizing::new(match std::str::from_utf8(value.as_slice()) {
                     Ok(s) => s.to_owned(),
                     Err(_) => {

@@ -67,7 +67,7 @@ Set up agentpass (https://github.com/traumventures/agentpass) for me and show me
 | `request KEY [-d DESC] [--reason R]` | Ask the user for a secret (`wait` prints the final name they chose) |
 | `generate KEY [-d DESC] [-l LEN] [--charset C] [-- cmd]` | Store a random value without unlocking; optionally hand it to `cmd` as env var (kept only if `cmd` succeeds) |
 | `cmd \| set KEY [--field F] [-d DESC]` | Store a value from stdin without unlocking |
-| `meta KEY [--type T] [--url U] [--username N] [--label L]… [--agents use\|none]` | Plain-text metadata of an item (login, card, note, totp, secret); works while locked |
+| `meta KEY [--type T] [--url U] [--username N] [--label L]… [--agents use\|none]` | Plain-text metadata of an item (login, card, note, totp, secret); works while locked. Opening an item to agents (`--agents use`, or a `--type` whose default is `use`) asks for a passkey in the browser |
 | `edit` | Passkey-protected editor: add, change, rename, delete secrets and folders |
 | `mv FROM TO` | Rename or move a secret or folder (`prod/`); needs an unlocked vault, never overwrites |
 | `rm [-r] KEY…` | Delete secrets, or folders with `-r`; works while locked |
@@ -77,9 +77,9 @@ Set up agentpass (https://github.com/traumventures/agentpass) for me and show me
 | `get KEY [--field F] [--totp]` | Value to stdout, for piping (refuses a terminal unless `--reveal`; `--totp` prints the current one-time code) |
 | `run -e KEY -e NAME=KEY -- cmd` | Run `cmd` with secrets as env vars |
 | `lock [--all]` · `status` | Lock now · show state and time left |
-| `name [NEW] [--scope shared\|private] [--owner O]…` · `passkey add\|list\|remove` | Vault name and owner · backup passkeys |
-| `recovery add\|list\|remove` · `unlock --paper-key` | Paper keys against lock-out · unlock with one (24 h) |
-| `export --keepass FILE.kdbx` | Emergency export of everything into a KeePass file with its own password (terminal only) |
+| `name [NEW] [--scope shared\|private] [--owner O]…` · `passkey add\|list\|remove` | Vault name and owner (scope and owners need a passkey in the browser) · backup passkeys (confirmed with an enrolled passkey) |
+| `recovery add\|list\|remove` · `unlock --paper-key` | Paper keys against lock-out (adding and removing need a passkey in the browser) · unlock with one (24 h) |
+| `export --keepass FILE.kdbx` | Emergency export of everything into a KeePass file with its own password (terminal only, confirmed with a passkey) |
 | `skill` · `init-skill` | Print · install the agent skill (Claude Code, Codex, Cursor, Copilot, Gemini CLI, OpenCode) |
 
 Exit codes: `0` ok · `1` error/declined · `2` usage or several vaults · `3` locked · `4` not found · `5` timeout.
@@ -93,7 +93,7 @@ Writing needs no unlock: values are sealed to the vault's public key. `generate`
 - `/` in a name makes folders: `production/DB_PASSWORD`, `testing/DB_PASSWORD`. `run -e production/DB_PASSWORD` exports `DB_PASSWORD`.
 
 - Each item has a type (`secret`, `login`, `card`, `note`, `totp`) and fields: `value` for a secret, `password` for a login, `number`/`cvc` for a card, … `set --field` and `get --field` reach any field; without it they use the item's main field. Name, URL, user name, labels and description are plain text on purpose (people and agents see what exists without unlocking); only field values are encrypted.
-- `agents = "none"` (default for cards) keeps an item away from agents: the daemon hands it out only to an interactive `get` on a terminal. That is a rule of the daemon, not encryption.
+- `agents = "none"` (default for cards) keeps an item away from agents: `get --reveal` hands it out only after a person confirmed it with a passkey in the browser (valid five minutes). The access is sealed into every value (see Security), so editing the file does not open an item.
 
 ```toml
 version = 2
@@ -137,9 +137,15 @@ Version 1 files still load; the first unlock rewrites them as version 2 (values 
 - **Daemon memory:** the key lives in `mlock`ed, `MADV_DONTDUMP` pages with guard pages, is zeroized on lock/expiry/sleep/logout, no core dumps, `PR_SET_DUMPABLE=0` / `PT_DENY_ATTACH` against same-user `ptrace`.
 - **Access:** Unix socket `0600` in a `0700` dir with peer-uid check; web UI on `127.0.0.1` only, `localhost` hosts only, same-origin POSTs, strict CSP, one-time 60-minute link tokens in the URL fragment.
 - **Editor:** needs the passkey, but doesn't unlock the vault for agents; existing values are never sent to the page.
+- **Agents can't raise their own rights:** an agent runs as the same user, can write the vault file and can call every command. So whatever gives it more goes through a passkey confirmation in the browser, which only the person can give: opening an item to agents, scope and owners, adding or removing a passkey or paper key, revealing an item closed to agents, `export --keepass`. The page names the action; the daemon then acts with the key from that passkey (the vault need not be unlocked) or hands out a grant for five minutes (reveal, export, enroll). Closing an item works directly.
+  - The access is sealed into each value: it is part of the associated data (`vault_id`, item id, field, access), so a value opens only with the access it was sealed with. Declaring `agents = "use"` in the file for a value sealed as `none` changes nothing. Values from before this (`ap1`/`ap2`) count as `none` until the next unlock reseals them with the declared access (a one-time migration).
+  - Closing an item through the file while the vault is locked only declares it; the next unlock reseals it as `none`. Until then an agent could undo the declaration and get back the old access, never more.
+  - `set` from the CLI seals with the declared access (it can't see how the other fields are sealed without the key); setting a new value into an item someone opened in the file thus opens that value. The editor in the browser uses the sealed access.
+  - Scope and owners are labels; until the metadata is signed, the confirmation is the only guard for them.
+  - `unlock --paper-key` needs no passkey: it is the way back when the passkeys are lost, and the paper key opens the file offline anyway.
 - **Tested:** memory scans of the running daemon (key only in a locked no-dump page, gone after `lock`), ptrace/core-dump denial, browser E2E with a virtual PRF authenticator.
 
-**Not covered:** while unlocked, any process of your user can ask for secrets (that's how the agent uses them); root/kernel; what a program does with a value after you pipe it in.
+**Not covered:** while unlocked, any process of your user can ask for the secrets open to agents (that's how the agent uses them); root/kernel; what a program does with a value after you pipe it in.
 
 ## FAQ
 

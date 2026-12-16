@@ -10,7 +10,9 @@ mod editor;
 mod tree;
 mod webauthn;
 
-use agentpass_protocol::{FlowCompletion, FlowInfo, RegisterInfo, UnlockInfo, VaultSummary};
+use agentpass_protocol::{
+    ConfirmInfo, FlowCompletion, FlowInfo, RegisterInfo, UnlockInfo, VaultSummary,
+};
 use yew::prelude::*;
 
 use duration::DurationPicker;
@@ -106,6 +108,9 @@ fn app() -> Html {
             },
             FlowInfo::Unlock(info) => html! {
                 <Unlock info={info.clone()} token={token.clone()} on_done={on_done.clone()} />
+            },
+            FlowInfo::Confirm(info) => html! {
+                <Confirm info={info.clone()} token={token.clone()} on_done={on_done.clone()} />
             },
         },
     };
@@ -319,6 +324,81 @@ fn unlock(props: &UnlockProps) -> Html {
                 { "While unlocked, programs running as your user can read these secrets through agentpass. Run " }
                 <code>{ "agentpass lock" }</code>
                 { " to lock early. It locks on its own when the time is up; sleep, logout and reboot lock it too." }
+            </p>
+        </form>
+    }
+}
+
+#[derive(Properties, PartialEq)]
+struct ConfirmProps {
+    info: ConfirmInfo,
+    token: String,
+    on_done: Callback<String>,
+}
+
+#[function_component(Confirm)]
+fn confirm(props: &ConfirmProps) -> Html {
+    let busy = use_state(|| false);
+    let error = use_state(|| None::<String>);
+
+    let send = {
+        let (busy, error) = (busy.clone(), error.clone());
+        let info = props.info.clone();
+        let token = props.token.clone();
+        let on_done = props.on_done.clone();
+        move |approve: bool| {
+            if *busy {
+                return;
+            }
+            busy.set(true);
+            error.set(None);
+            let (busy, error) = (busy.clone(), error.clone());
+            let (info, token, on_done) = (info.clone(), token.clone(), on_done.clone());
+            wasm_bindgen_futures::spawn_local(async move {
+                let result = async {
+                    let completion = if approve {
+                        let out = webauthn::evaluate(&info).await?;
+                        FlowCompletion::Confirmed {
+                            credential_id: out.credential_id,
+                            prf_output: out.prf_output,
+                        }
+                    } else {
+                        FlowCompletion::Declined
+                    };
+                    api::complete(&token, &completion).await
+                }
+                .await;
+                busy.set(false);
+                match result {
+                    Ok(msg) => on_done.emit(msg),
+                    Err(e) if !approve => on_done.emit(e),
+                    Err(e) => error.set(Some(e)),
+                }
+            });
+        }
+    };
+    let onsubmit = {
+        let send = send.clone();
+        Callback::from(move |e: SubmitEvent| {
+            e.prevent_default();
+            send(true);
+        })
+    };
+    let ondecline = Callback::from(move |_: MouseEvent| send(false));
+
+    html! {
+        <form {onsubmit}>
+            <h1>{ "Confirm" }</h1>
+            <p><b>{ &props.info.action }</b></p>
+            if let Some(d) = &props.info.detail { <p>{ d }</p> }
+            <VaultCard vault={props.info.vault.clone()} />
+            if let Some(e) = &*error { <p class="error" role="alert">{ e }</p> }
+            <button type="submit" class="primary" disabled={*busy}>
+                { if *busy { "Waiting for passkey…" } else { "Confirm with passkey" } }
+            </button>
+            <button type="button" onclick={ondecline} disabled={*busy}>{ "Decline" }</button>
+            <p class="hint muted">
+                { "Agents can start this request but cannot confirm it: only a passkey of this vault can. Decline if you did not expect it." }
             </p>
         </form>
     }

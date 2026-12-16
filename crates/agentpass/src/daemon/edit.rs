@@ -108,8 +108,20 @@ fn apply_inner(v: &mut Vault, key: &PrivateKey, ops: &[EditOp]) -> Result<usize,
                 }
                 Some(val) => {
                     upgrade_item(item, k, key, &public, &id)?;
+                    // A new value gets the access agents already have, not
+                    // the declaration: that one could have been opened in
+                    // the file.
+                    let access = vault::effective_access(key, &public, &id, k, item)
+                        .map_err(|e| Fail::internal(format!("{k}: {e}")))?;
                     let field = item.primary_field();
-                    let sealed = crypto::seal_field(&public, &id, &item.id, field, val.as_bytes())?;
+                    let sealed = crypto::seal_field(
+                        &public,
+                        &id,
+                        &item.id,
+                        field,
+                        access.as_str(),
+                        val.as_bytes(),
+                    )?;
                     item.fields.insert(field.to_owned(), sealed);
                 }
                 None if !exists => return Err(invalid(format!("{k}: a new secret needs a value"))),
@@ -122,7 +134,8 @@ fn apply_inner(v: &mut Vault, key: &PrivateKey, ops: &[EditOp]) -> Result<usize,
     Ok(ops.len())
 }
 
-/// Gives `item` an id and reseals its version 1 values as v2 fields.
+/// Gives `item` an id and reseals its version 1 values (bound to the name)
+/// as `ap3:` fields with the declared access, like [`Vault::upgrade`].
 fn upgrade_item(
     item: &mut Item,
     name: &str,
@@ -133,11 +146,13 @@ fn upgrade_item(
     if item.id.is_empty() {
         item.id = vault::new_item_id();
     }
+    let access = item.agent_access().as_str();
     for (field, sealed) in item.fields.iter_mut() {
         if crypto::is_v1_value(sealed) {
             let plain = crypto::open_value(key, public, vault_id, name, sealed)
                 .map_err(|e| Fail::internal(format!("{name}: {e}")))?;
-            *sealed = crypto::seal_field(public, vault_id, &item.id, field, plain.as_slice())?;
+            *sealed =
+                crypto::seal_field(public, vault_id, &item.id, field, access, plain.as_slice())?;
         }
     }
     Ok(())
@@ -169,7 +184,7 @@ mod tests {
     fn get(v: &Vault, key: &PrivateKey, k: &str) -> String {
         let field = v.file.secrets[k].primary_field();
         let p = v.open_field(key, k, field).unwrap();
-        String::from_utf8(p.as_slice().to_vec()).unwrap()
+        String::from_utf8(p.value.as_slice().to_vec()).unwrap()
     }
 
     #[test]

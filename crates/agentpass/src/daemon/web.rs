@@ -207,7 +207,7 @@ async fn asset(req: Request) -> Response {
     let path = req.uri().path();
     if matches!(
         path,
-        "/" | "/setup" | "/unlock" | "/enroll" | "/edit" | "/request"
+        "/" | "/setup" | "/unlock" | "/enroll" | "/edit" | "/request" | "/confirm"
     ) {
         let (html, csp) = index();
         return Response::builder()

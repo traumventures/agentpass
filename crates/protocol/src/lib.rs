@@ -39,6 +39,23 @@ pub enum FlowInfo {
     Edit(EditInfo),
     /// The agent asks the user to provide one secret.
     Request(RequestInfo),
+    /// A person confirms one sensitive action with a passkey.
+    Confirm(ConfirmInfo),
+}
+
+/// An action that needs a person: the daemon writes `action` and `detail`
+/// (never the agent), and a passkey assertion with PRF proves the person.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConfirmInfo {
+    pub vault: VaultSummary,
+    pub rp_id: String,
+    pub challenge: String,
+    pub passkeys: Vec<PasskeyDescriptor>,
+    /// What happens on confirmation, one sentence.
+    pub action: String,
+    /// Consequences worth knowing before confirming.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// Parameters for opening the editor: a passkey assertion (PRF) proves the
@@ -201,6 +218,11 @@ pub enum FlowCompletion {
         credential_id: String,
         prf_output: String,
     },
+    /// Passkey check that confirms a [`FlowInfo::Confirm`] action.
+    Confirmed {
+        credential_id: String,
+        prf_output: String,
+    },
     /// The user provided the requested secret (possibly under another name).
     Provided {
         key: String,
@@ -224,6 +246,7 @@ impl std::fmt::Debug for FlowCompletion {
             FlowCompletion::Registered { .. } => "Registered",
             FlowCompletion::Unlocked { .. } => "Unlocked",
             FlowCompletion::EditAuth { .. } => "EditAuth",
+            FlowCompletion::Confirmed { .. } => "Confirmed",
             FlowCompletion::Provided { .. } => "Provided",
             FlowCompletion::Declined => "Declined",
             FlowCompletion::EditClosed => "EditClosed",

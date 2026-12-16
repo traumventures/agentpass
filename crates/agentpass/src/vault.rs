@@ -192,8 +192,9 @@ impl std::str::FromStr for ItemType {
     }
 }
 
-/// Whether agents may read an item's fields through the daemon. A policy of
-/// the daemon, not a cryptographic boundary: agents run as the same user.
+/// Whether agents may read an item's fields through the daemon. Bound into
+/// every `ap3:` field, so editing the declaration in the file can close an
+/// item but never open one (see [`Opened::access`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentAccess {
@@ -202,6 +203,15 @@ pub enum AgentAccess {
 }
 
 impl AgentAccess {
+    /// The other value: what a field sealed for one access is tried with
+    /// when the declared access does not open it.
+    fn other(self) -> Self {
+        match self {
+            AgentAccess::Use => AgentAccess::None,
+            AgentAccess::None => AgentAccess::Use,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             AgentAccess::Use => "use",
@@ -241,7 +251,7 @@ pub struct Item {
     /// `None`: the type's default ([`ItemType::default_agents`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agents: Option<AgentAccess>,
-    /// Sealed fields by name (`ap2:`, or `ap1:` from version 1).
+    /// Sealed fields by name (`ap3:`; `ap2:` or `ap1:` until the next unlock).
     #[serde(default)]
     pub fields: BTreeMap<String, String>,
     /// Version 1 only: the sealed value (moved to `fields.value` on load).
@@ -422,7 +432,8 @@ impl Vault {
         if item.id.is_empty() {
             item.id = new_item_id();
         }
-        let sealed = crypto::seal_field(&public, &vault_id, &item.id, field, value)?;
+        let access = item.agent_access().as_str();
+        let sealed = crypto::seal_field(&public, &vault_id, &item.id, field, access, value)?;
         item.fields.insert(field.to_owned(), sealed);
         Ok(())
     }
@@ -441,8 +452,10 @@ impl Vault {
         Ok(())
     }
 
-    /// Decrypts one field of an item.
-    pub fn open_field(&self, key: &PrivateKey, name: &str, field: &str) -> Result<SecureBuf> {
+    /// Decrypts one field of an item, with the access agents have to it:
+    /// the declared access only if the field was sealed with it (see
+    /// [`Opened::access`]).
+    pub fn open_field(&self, key: &PrivateKey, name: &str, field: &str) -> Result<Opened> {
         let item = self
             .file
             .secrets
@@ -461,6 +474,53 @@ impl Vault {
             field,
             sealed,
         )?)
+    }
+
+    /// What agents may do with an item: [`AgentAccess::Use`] only if it is
+    /// declared and every field was sealed with it.
+    pub fn effective_access(&self, key: &PrivateKey, name: &str) -> Result<AgentAccess> {
+        let item = self
+            .file
+            .secrets
+            .get(name)
+            .ok_or_else(|| anyhow!("no item named {name:?}"))?;
+        effective_access(key, &self.public_key()?, self.id(), name, item)
+    }
+
+    /// Sets an item's agent access and reseals every field with it. Opening
+    /// an item to agents needs the private key, so it cannot be done by
+    /// editing the file; the daemon does it only after a person confirmed
+    /// it with a passkey.
+    pub fn reseal_item(&mut self, key: &PrivateKey, name: &str, access: AgentAccess) -> Result<()> {
+        let public = self.public_key()?;
+        let vault_id = self.file.vault_id.clone();
+        let item = self
+            .file
+            .secrets
+            .get_mut(name)
+            .ok_or_else(|| anyhow!("no item named {name:?}"))?;
+        if item.id.is_empty() {
+            item.id = new_item_id();
+        }
+        let mut fields = BTreeMap::new();
+        for (field, sealed) in &item.fields {
+            let opened = open_sealed(key, &public, &vault_id, name, item, field, sealed)
+                .with_context(|| format!("{name}.{field}"))?;
+            fields.insert(
+                field.clone(),
+                crypto::seal_field(
+                    &public,
+                    &vault_id,
+                    &item.id,
+                    field,
+                    access.as_str(),
+                    opened.value.as_slice(),
+                )?,
+            );
+        }
+        item.fields = fields;
+        item.agents = (access != item.kind.default_agents()).then_some(access);
+        Ok(())
     }
 
     pub fn passkey(&self, credential_id: &str) -> Option<&PasskeyEntry> {
@@ -531,10 +591,15 @@ impl Vault {
         Ok(crypto::open_vault_key(file, identity, &self.public_key()?)?)
     }
 
-    /// Brings everything the unlocked `key` can reach to version 2: item ids,
-    /// `ap2:` fields, the passkey `credential_id` (just used with `prf`)
+    /// Brings everything the unlocked `key` can reach up to date: item ids,
+    /// `ap3:` fields, the passkey `credential_id` (just used with `prf`)
     /// from a wrapped key to a recipient, and the vault key file. Returns
     /// whether anything changed.
+    ///
+    /// `ap1:`/`ap2:` fields are resealed with the declared agent access:
+    /// the one time the plain-text declaration is trusted. `ap3:` fields
+    /// declared closed but sealed open are closed; the reverse never happens
+    /// here (see [`Vault::reseal_item`]).
     pub fn upgrade(&mut self, key: &PrivateKey, passkey: Option<(&str, &[u8])>) -> Result<bool> {
         let public = self.public_key()?;
         let vault_id = self.file.vault_id.clone();
@@ -544,17 +609,33 @@ impl Vault {
                 item.id = new_item_id();
                 changed = true;
             }
-            let legacy: Vec<String> = item
-                .fields
-                .iter()
-                .filter(|(_, s)| crypto::is_v1_value(s))
-                .map(|(f, _)| f.clone())
-                .collect();
-            for field in legacy {
-                let plain = crypto::open_value(key, &public, &vault_id, name, &item.fields[&field])
-                    .with_context(|| format!("{name}: version 1 value"))?;
-                let sealed =
-                    crypto::seal_field(&public, &vault_id, &item.id, &field, plain.as_slice())?;
+            let declared = item.agent_access();
+            let mut resealed = Vec::new();
+            for (field, sealed) in &item.fields {
+                let stale = !crypto::is_v3_field(sealed)
+                    || (declared == AgentAccess::None
+                        && crypto::open_field(
+                            key, &public, &vault_id, &item.id, field, "none", sealed,
+                        )
+                        .is_err());
+                if !stale {
+                    continue;
+                }
+                let opened = open_sealed(key, &public, &vault_id, name, item, field, sealed)
+                    .with_context(|| format!("{name}.{field}"))?;
+                resealed.push((
+                    field.clone(),
+                    crypto::seal_field(
+                        &public,
+                        &vault_id,
+                        &item.id,
+                        field,
+                        declared.as_str(),
+                        opened.value.as_slice(),
+                    )?,
+                ));
+            }
+            for (field, sealed) in resealed {
                 item.fields.insert(field, sealed);
                 changed = true;
             }
@@ -608,13 +689,21 @@ impl Vault {
             if item.id.is_empty() {
                 item.id = new_item_id();
             }
+            let access = effective_access(old, &old_public, &vault_id, name, item)?;
             let mut fields = BTreeMap::new();
             for (field, sealed) in &item.fields {
-                let plain = open_sealed(old, &old_public, &vault_id, name, item, field, sealed)
+                let opened = open_sealed(old, &old_public, &vault_id, name, item, field, sealed)
                     .with_context(|| format!("{name}.{field}"))?;
                 fields.insert(
                     field.clone(),
-                    crypto::seal_field(&new_public, &vault_id, &item.id, field, plain.as_slice())?,
+                    crypto::seal_field(
+                        &new_public,
+                        &vault_id,
+                        &item.id,
+                        field,
+                        access.as_str(),
+                        opened.value.as_slice(),
+                    )?,
                 );
             }
             item.fields = fields;
@@ -627,7 +716,17 @@ impl Vault {
     }
 }
 
-fn open_sealed(
+/// A decrypted field and what agents may do with it.
+pub struct Opened {
+    pub value: SecureBuf,
+    /// The declared access if the field was sealed with it, otherwise
+    /// [`AgentAccess::None`]: whoever can write the file can change the
+    /// declaration, not the sealed binding. `ap1:`/`ap2:` fields carry no
+    /// binding and count as closed until the next unlock reseals them.
+    pub access: AgentAccess,
+}
+
+pub(crate) fn open_sealed(
     key: &PrivateKey,
     public: &[u8; KEY_LEN],
     vault_id: &str,
@@ -635,12 +734,57 @@ fn open_sealed(
     item: &Item,
     field: &str,
     sealed: &str,
-) -> Result<SecureBuf, crypto::CryptoError> {
+) -> Result<Opened, crypto::CryptoError> {
+    let closed = |value| Opened {
+        value,
+        access: AgentAccess::None,
+    };
     if crypto::is_v1_value(sealed) {
-        crypto::open_value(key, public, vault_id, name, sealed)
-    } else {
-        crypto::open_field(key, public, vault_id, &item.id, field, sealed)
+        return crypto::open_value(key, public, vault_id, name, sealed).map(closed);
     }
+    if !crypto::is_v3_field(sealed) {
+        return crypto::open_field_v2(key, public, vault_id, &item.id, field, sealed).map(closed);
+    }
+    let declared = item.agent_access();
+    match crypto::open_field(
+        key,
+        public,
+        vault_id,
+        &item.id,
+        field,
+        declared.as_str(),
+        sealed,
+    ) {
+        Ok(value) => Ok(Opened {
+            value,
+            access: declared,
+        }),
+        Err(first) => {
+            let other = declared.other().as_str();
+            crypto::open_field(key, public, vault_id, &item.id, field, other, sealed)
+                .map(closed)
+                .map_err(|_| first)
+        }
+    }
+}
+
+/// [`AgentAccess::Use`] only if `item` declares it and every field opens
+/// with it.
+pub(crate) fn effective_access(
+    key: &PrivateKey,
+    public: &[u8; KEY_LEN],
+    vault_id: &str,
+    name: &str,
+    item: &Item,
+) -> Result<AgentAccess> {
+    for (field, sealed) in &item.fields {
+        let opened = open_sealed(key, public, vault_id, name, item, field, sealed)
+            .with_context(|| format!("{name}.{field}"))?;
+        if opened.access == AgentAccess::None {
+            return Ok(AgentAccess::None);
+        }
+    }
+    Ok(item.agent_access())
 }
 
 /// Parses a vault file of any supported version into the version 2 model.
@@ -966,7 +1110,11 @@ mod tests {
     }
 
     fn open(v: &Vault, key: &PrivateKey, name: &str, field: &str) -> Vec<u8> {
-        v.open_field(key, name, field).unwrap().as_slice().to_vec()
+        v.open_field(key, name, field)
+            .unwrap()
+            .value
+            .as_slice()
+            .to_vec()
     }
 
     #[test]
@@ -1121,6 +1269,11 @@ mod tests {
         assert_eq!(v.file.version, VERSION);
         assert_eq!(open(&v, &key, "API_TOKEN", "value"), b"tok");
         assert_eq!(open(&v, &key, "NEW", "value"), b"added-locked");
+        // Values from before the access was sealed in stay closed to agents
+        // until an unlock reseals them with what the file declares.
+        let access = |v: &Vault, name: &str| v.open_field(&key, name, "value").unwrap().access;
+        assert_eq!(access(&v, "API_TOKEN"), AgentAccess::None);
+        assert_eq!(access(&v, "NEW"), AgentAccess::Use);
 
         // Unlocking with passkey one upgrades it and every value.
         assert!(v.upgrade(&unlocked, Some(("c1", &[1; 32]))).unwrap());
@@ -1140,6 +1293,7 @@ mod tests {
             ("NEW", b"added-locked"),
         ] {
             assert_eq!(open(&v, &key, name, "value"), plain);
+            assert_eq!(access(&v, name), AgentAccess::Use);
         }
         assert!(v.unlock_with_passkey("c1", &[1; 32]).is_ok());
         assert!(v.unlock_with_passkey("c2", &[2; 32]).is_ok());

@@ -30,9 +30,14 @@ pub enum Request {
         name: Option<String>,
         label: Option<String>,
     },
+    /// Starts registering another passkey. Needs a grant from a confirmed
+    /// [`ConfirmAction::Enroll`]: a passkey slipped in by a program (a
+    /// virtual authenticator) would otherwise be as good as the person's.
     Enroll {
         vault_path: PathBuf,
         label: Option<String>,
+        #[serde(default)]
+        grant: Option<String>,
     },
     Unlock {
         vault_path: PathBuf,
@@ -56,25 +61,17 @@ pub enum Request {
         /// Field of the item; its main field when absent.
         #[serde(default)]
         field: Option<String>,
-        /// A person at a terminal asks (see [`crate::vault::AgentAccess`]).
+        /// A confirmed [`ConfirmAction::Reveal`] or [`ConfirmAction::Export`]
+        /// (the flow id): reads items closed to agents, even while locked.
         #[serde(default)]
-        interactive: bool,
+        grant: Option<String>,
     },
-    /// Removes a passkey or paper key (by label or id) and rotates the
-    /// vault key. Needs the vault unlocked.
-    RemoveKey {
+    /// Starts a browser flow in which a person confirms `action` with a
+    /// passkey. Actions that change the vault run when confirmed; reading
+    /// and enrolling hand out a grant (the flow id) for five minutes.
+    Confirm {
         vault_path: PathBuf,
-        #[serde(default)]
-        passkey: Option<String>,
-        #[serde(default)]
-        recovery: Option<String>,
-    },
-    /// Adds a paper key (an age recipient) to the vault key file. Needs the
-    /// vault unlocked.
-    AddRecovery {
-        vault_path: PathBuf,
-        label: String,
-        recipient: String,
+        action: ConfirmAction,
     },
     /// Unlocks with a paper key, sent as `len` raw bytes after the line.
     UnlockRecovery {
@@ -92,6 +89,33 @@ pub enum Request {
         vault_path: Option<PathBuf>,
     },
     Shutdown,
+}
+
+/// What only a person may do: anything that gives agents more than they
+/// have. Agents can ask, but the confirmation needs a passkey of the vault.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum ConfirmAction {
+    /// Read an item that is closed to agents (`get --reveal`).
+    Reveal { key: String },
+    /// Read every item, for `export`.
+    Export,
+    /// Open an item to agents: seal its fields with `agents = "use"`.
+    OpenItem { key: String },
+    /// Change who the vault is shared with.
+    VaultInfo {
+        scope: Option<crate::vault::Scope>,
+        owners: Vec<String>,
+    },
+    /// Add a paper key (an age recipient).
+    AddRecovery { label: String, recipient: String },
+    /// Remove a passkey or paper key (by label or id) and rotate the key.
+    RemoveKey {
+        passkey: Option<String>,
+        recovery: Option<String>,
+    },
+    /// Register another passkey (then [`Request::Enroll`] with the grant).
+    Enroll,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -300,24 +324,24 @@ impl Client {
 
     /// Fetches a secret value into locked memory.
     pub fn get_secret(&self, vault_path: &Path, key: &str) -> Result<SecureBuf> {
-        self.get_field(vault_path, key, None, false)
+        self.get_field(vault_path, key, None, None)
     }
 
     /// Fetches one field of an item (its main field for `None`) into locked
-    /// memory. `interactive` marks a person at a terminal: only then are
-    /// items with `agents = "none"` handed out.
+    /// memory. Items closed to agents need `grant`, the id of a confirmation
+    /// a person gave with a passkey (see [`ConfirmAction`]).
     pub fn get_field(
         &self,
         vault_path: &Path,
         key: &str,
         field: Option<&str>,
-        interactive: bool,
+        grant: Option<&str>,
     ) -> Result<SecureBuf> {
         let (mut stream, resp) = self.send(&Request::Get {
             vault_path: vault_path.to_owned(),
             key: key.to_owned(),
             field: field.map(str::to_owned),
-            interactive,
+            grant: grant.map(str::to_owned),
         })?;
         let Response::Secret { len } = resp else {
             bail!("unexpected daemon response");

@@ -75,7 +75,9 @@ agentpass generate github --field password                       # new password 
 agentpass meta github --type login --url https://github.com --username ops@example.com --label dev
 ```
 
-Items marked `agents = "none"` (cards by default) answer exit 1 to you: they are for the user only. Don't work around it. Paper keys (`recovery`), `unlock --paper-key` and `export --keepass` are for the user at a terminal; never run them yourself.
+Items marked `agents = "none"` (cards by default) answer exit 1 to you: they are for the user only. Don't work around it; editing the vault file does not open them. Paper keys (`recovery`), `unlock --paper-key` and `export --keepass` are for the user at a terminal; never run them yourself.
+
+Only with confirmation: whatever gives agents more needs the user to confirm it with a passkey in the browser: `meta --agents use` (or a `--type` that opens an item), `name --scope/--owner`, `passkey add|remove`, `recovery add|remove`, `get --reveal` of a closed item, `export --keepass`. These commands block until the confirmation is done, so don't run them yourself: tell the user the exact command to run in their terminal and what it changes. If the user declines, accept it. Restricting (`meta --agents none`) works directly.
 
 ## Renaming, moving and deleting
 

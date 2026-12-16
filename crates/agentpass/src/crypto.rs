@@ -26,6 +26,7 @@ const TAG_LEN: usize = 16;
 const VALUE_PREFIX: &str = "ap1:";
 const WRAP_PREFIX: &str = "apw1:";
 const FIELD_PREFIX: &str = "ap2:";
+const FIELD_V3_PREFIX: &str = "ap3:";
 /// Upper bound for a single secret value.
 pub const MAX_VALUE_LEN: usize = 1 << 20;
 
@@ -155,6 +156,15 @@ const V2_FIELD: Domain = Domain {
     prefix: FIELD_PREFIX,
 };
 
+/// v3 item fields: like v2, plus who may read them (`use` or `none` for
+/// agents). Only someone holding the vault key can move a value from `none`
+/// to `use` (it has to be resealed), so editing the plain-text `agents`
+/// setting in the file cannot open an item to agents.
+const V3_FIELD: Domain = Domain {
+    aad: b"agentpass v3 field\0",
+    info: b"agentpass v3 field key",
+    prefix: FIELD_V3_PREFIX,
+};
 fn aad(domain: &Domain, parts: &[&str]) -> Vec<u8> {
     let mut aad = domain.aad.to_vec();
     for (i, part) in parts.iter().enumerate() {
@@ -273,25 +283,46 @@ pub fn open_value(
     )
 }
 
-/// Encrypts one field of an item to the vault's public key. Only the public
-/// key is needed, so agents can add values while the vault is locked.
+/// Encrypts one field of an item to the vault's public key, bound to the
+/// agents setting `access` (`use` or `none`). Only the public key is needed,
+/// so agents can add values while the vault is locked.
 pub fn seal_field(
     public: &[u8; KEY_LEN],
     vault_id: &str,
     item_id: &str,
     field: &str,
+    access: &str,
     plaintext: &[u8],
 ) -> Result<String, CryptoError> {
     seal(
-        &V2_FIELD,
+        &V3_FIELD,
         public,
-        &aad(&V2_FIELD, &[vault_id, item_id, field]),
+        &aad(&V3_FIELD, &[vault_id, item_id, field, access]),
         plaintext,
     )
 }
-
-/// Decrypts one field of an item straight into locked memory.
+/// Decrypts one v3 field sealed for `access` straight into locked memory.
 pub fn open_field(
+    key: &PrivateKey,
+    public: &[u8; KEY_LEN],
+    vault_id: &str,
+    item_id: &str,
+    field: &str,
+    access: &str,
+    sealed: &str,
+) -> Result<SecureBuf, CryptoError> {
+    open(
+        &V3_FIELD,
+        key,
+        public,
+        &aad(&V3_FIELD, &[vault_id, item_id, field, access]),
+        sealed,
+    )
+}
+
+/// Decrypts a v2 field (written before the agents setting was bound to the
+/// value); it is resealed as v3 on the next unlock.
+pub fn open_field_v2(
     key: &PrivateKey,
     public: &[u8; KEY_LEN],
     vault_id: &str,
@@ -306,6 +337,11 @@ pub fn open_field(
         &aad(&V2_FIELD, &[vault_id, item_id, field]),
         sealed,
     )
+}
+
+/// True for a v3 field (bound to the item's agents setting).
+pub fn is_v3_field(sealed: &str) -> bool {
+    sealed.starts_with(FIELD_V3_PREFIX)
 }
 
 /// True for a v1 value (bound to the secret's name instead of an item id).
@@ -593,26 +629,30 @@ mod tests {
     #[test]
     fn field_roundtrip_and_binding() {
         let (k, p) = setup();
-        let s = seal_field(&p, "vault", "01ITEM", "password", b"hunter2").unwrap();
-        assert!(s.starts_with("ap2:"));
+        let s = seal_field(&p, "vault", "01ITEM", "password", "use", b"hunter2").unwrap();
+        assert!(s.starts_with("ap3:"));
+        assert!(is_v3_field(&s));
         assert!(!is_v1_value(&s));
-        let out = open_field(&k, &p, "vault", "01ITEM", "password", &s).unwrap();
+        let out = open_field(&k, &p, "vault", "01ITEM", "password", "use", &s).unwrap();
         assert_eq!(out.as_slice(), b"hunter2");
-        for (v, i, f) in [
-            ("other", "01ITEM", "password"),
-            ("vault", "01OTHER", "password"),
-            ("vault", "01ITEM", "username"),
+        for (v, i, f, a) in [
+            ("other", "01ITEM", "password", "use"),
+            ("vault", "01OTHER", "password", "use"),
+            ("vault", "01ITEM", "username", "use"),
+            // The agents setting is part of the binding.
+            ("vault", "01ITEM", "password", "none"),
         ] {
             assert!(matches!(
-                open_field(&k, &p, v, i, f, &s),
+                open_field(&k, &p, v, i, f, a, &s),
                 Err(CryptoError::Decrypt)
             ));
         }
-        // v1 and v2 ciphertexts are not interchangeable.
+        // v1, v2 and v3 ciphertexts are not interchangeable.
         let v1 = seal_value(&p, "vault", "K", b"x").unwrap();
         assert!(is_v1_value(&v1));
-        assert!(open_field(&k, &p, "vault", "K", "value", &v1).is_err());
+        assert!(open_field(&k, &p, "vault", "K", "value", "use", &v1).is_err());
         assert!(open_value(&k, &p, "vault", "K", &s).is_err());
+        assert!(open_field_v2(&k, &p, "vault", "01ITEM", "password", &s).is_err());
     }
 
     #[test]
