@@ -382,7 +382,10 @@ fn vault_view(props: &ViewProps) -> Html {
     let sel = {
         let first = props.popup.site.as_deref().and_then(|site| {
             let secrets = &props.info.vault.secrets;
-            secrets.iter().find(|s| on_site(Some(site), s)).map(|s| s.key.clone())
+            secrets
+                .iter()
+                .find(|s| on_site(Some(site), s))
+                .map(|s| s.key.clone())
         });
         use_state(move || first.map_or(Sel::None, Sel::Item))
     };
