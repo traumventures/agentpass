@@ -36,6 +36,9 @@ pub fn router(d: Arc<Daemon>) -> Router {
         .route("/api/flow", get(flow_info))
         .route("/api/flow/complete", post(flow_complete))
         .route("/api/edit", post(edit))
+        .route("/api/reveal", post(reveal))
+        .route("/api/vaults", get(vaults))
+        .route("/api/vaults/open", post(open_vault))
         .fallback(get(asset))
         .layer(middleware::from_fn_with_state(d.clone(), guard))
         .with_state(d)
@@ -164,6 +167,38 @@ async fn edit(
     Ok(Json(result))
 }
 
+async fn reveal(
+    State(d): State<Arc<Daemon>>,
+    headers: HeaderMap,
+    Json(body): Json<proto::RevealRequest>,
+) -> Result<Json<proto::RevealResult>, Fail> {
+    let token = flow_token(&headers)?.to_owned();
+    let result = tokio::task::spawn_blocking(move || d.reveal(&token, body))
+        .await
+        .map_err(Fail::internal)??;
+    Ok(Json(result))
+}
+
+/// The vaults the `/vault` page offers. Names and paths only; a page on
+/// another origin cannot read the answer (no CORS), and opening one is a
+/// POST, which needs this origin.
+async fn vaults(State(d): State<Arc<Daemon>>) -> Result<Json<Vec<proto::KnownVault>>, Fail> {
+    let list = tokio::task::spawn_blocking(move || d.known_vaults())
+        .await
+        .map_err(Fail::internal)?;
+    Ok(Json(list))
+}
+
+async fn open_vault(
+    State(d): State<Arc<Daemon>>,
+    Json(body): Json<proto::OpenVault>,
+) -> Result<Json<proto::OpenedVault>, Fail> {
+    let token = tokio::task::spawn_blocking(move || d.open_vault(&body.path))
+        .await
+        .map_err(Fail::internal)??;
+    Ok(Json(proto::OpenedVault { token }))
+}
+
 /// index.html plus the CSP that allows exactly its inline scripts.
 fn index() -> &'static (String, String) {
     static INDEX: OnceLock<(String, String)> = OnceLock::new();
@@ -207,7 +242,7 @@ async fn asset(req: Request) -> Response {
     let path = req.uri().path();
     if matches!(
         path,
-        "/" | "/setup" | "/unlock" | "/enroll" | "/edit" | "/request" | "/confirm"
+        "/" | "/setup" | "/unlock" | "/enroll" | "/edit" | "/request" | "/confirm" | "/vault"
     ) {
         let (html, csp) = index();
         return Response::builder()

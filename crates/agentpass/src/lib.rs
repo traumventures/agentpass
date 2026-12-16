@@ -9,4 +9,5 @@ pub mod import;
 pub mod ipc;
 pub mod secmem;
 pub mod skill;
+pub mod totp;
 pub mod vault;

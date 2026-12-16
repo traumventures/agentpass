@@ -69,11 +69,24 @@ const COLUMNS: &[(Col, &[&str])] = &[
     (Col::Name, &["name", "title", "account"]),
     (
         Col::Url,
-        &["url", "login uri", "web site", "website", "urls", "login url"],
+        &[
+            "url",
+            "login uri",
+            "web site",
+            "website",
+            "urls",
+            "login url",
+        ],
     ),
     (
         Col::Username,
-        &["username", "login username", "login name", "user name", "user"],
+        &[
+            "username",
+            "login username",
+            "login name",
+            "user name",
+            "user",
+        ],
     ),
     (Col::Password, &["password", "login password"]),
     (
@@ -105,7 +118,12 @@ const COLUMNS: &[(Col, &[&str])] = &[
     ),
     (
         Col::Cardholder,
-        &["cardholder", "cardholder name", "name on card", "card holder"],
+        &[
+            "cardholder",
+            "cardholder name",
+            "name on card",
+            "card holder",
+        ],
     ),
 ];
 
@@ -115,7 +133,11 @@ pub fn parse(source: Source, input: impl Read) -> Result<Vec<Entry>> {
     let headers = reader.headers().context("reading the CSV header")?.clone();
     let mut columns: Vec<Option<Col>> = Vec::new();
     for h in headers.iter() {
-        let h = h.trim_start_matches('\u{feff}').trim().to_lowercase().replace('_', " ");
+        let h = h
+            .trim_start_matches('\u{feff}')
+            .trim()
+            .to_lowercase()
+            .replace('_', " ");
         let col = COLUMNS
             .iter()
             .find(|(_, names)| names.contains(&h.as_str()))
@@ -170,11 +192,13 @@ fn entry<'a>(source: Source, get: &dyn Fn(Col) -> Option<&'a str>) -> Option<Ent
     }
     let kind = if get(Col::Number).is_some() || declared.as_deref() == Some("card") {
         ItemType::Card
-    } else if matches!(declared.as_deref(), Some("note" | "securenote" | "secure note"))
-        || (get(Col::Password).is_none()
-            && get(Col::Totp).is_none()
-            && username.is_none()
-            && url.is_none())
+    } else if matches!(
+        declared.as_deref(),
+        Some("note" | "securenote" | "secure note")
+    ) || (get(Col::Password).is_none()
+        && get(Col::Totp).is_none()
+        && username.is_none()
+        && url.is_none())
     {
         ItemType::Note
     } else {
@@ -208,7 +232,12 @@ fn entry<'a>(source: Source, get: &dyn Fn(Col) -> Option<&'a str>) -> Option<Ent
         .or_else(|| url.as_deref().map(|u| host(u).to_owned()))
         .unwrap_or_default();
     let mut folder: Vec<String> = get(Col::Folder)
-        .map(|f| f.split(['/', '\\']).map(segment).filter(|s| !s.is_empty()).collect())
+        .map(|f| {
+            f.split(['/', '\\'])
+                .map(segment)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
         .unwrap_or_default();
     // KeePass puts every group under the database's root group.
     if source == Source::Keepass && !folder.is_empty() {
@@ -217,7 +246,13 @@ fn entry<'a>(source: Source, get: &dyn Fn(Col) -> Option<&'a str>) -> Option<Ent
     let labels = get(Col::Tags)
         .map(|t| {
             t.split([',', ';'])
-                .map(|t| t.trim().chars().filter(|c| !c.is_control()).take(64).collect::<String>())
+                .map(|t| {
+                    t.trim()
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(64)
+                        .collect::<String>()
+                })
                 .filter(|t| !t.is_empty())
                 .collect()
         })
@@ -339,15 +374,15 @@ pub struct Plan {
 /// compared by content). Within the file, rows that are equal in everything
 /// are imported once. New names that are taken get `-2`, `-3`, ….
 pub fn plan(secrets: &BTreeMap<String, Item>, entries: Vec<Entry>) -> Plan {
-    let identity = |kind: ItemType, key: &str, url: Option<&str>, user: Option<&str>| {
-        match (kind, url, user) {
-            (ItemType::Login, u, n) if u.is_some() || n.is_some() => format!(
-                "login\n{}\n{}",
-                u.map(normalize_url).unwrap_or_default(),
-                n.unwrap_or_default().to_lowercase()
-            ),
-            _ => format!("{}\n{key}", kind.as_str()),
-        }
+    let identity = |kind: ItemType, key: &str, url: Option<&str>, user: Option<&str>| match (
+        kind, url, user,
+    ) {
+        (ItemType::Login, u, n) if u.is_some() || n.is_some() => format!(
+            "login\n{}\n{}",
+            u.map(normalize_url).unwrap_or_default(),
+            n.unwrap_or_default().to_lowercase()
+        ),
+        _ => format!("{}\n{key}", kind.as_str()),
     };
     let mut known: BTreeMap<String, String> = secrets
         .iter()
@@ -395,7 +430,11 @@ fn fingerprint(e: &Entry) -> Vec<u8> {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(e.kind.as_str());
-    for part in [e.key.as_str(), e.url.as_deref().unwrap_or(""), e.username.as_deref().unwrap_or("")] {
+    for part in [
+        e.key.as_str(),
+        e.url.as_deref().unwrap_or(""),
+        e.username.as_deref().unwrap_or(""),
+    ] {
         h.update([0]);
         h.update(part);
     }
@@ -504,7 +543,9 @@ mod tests {
 
     #[test]
     fn rejects_files_that_are_not_exports() {
-        let Err(err) = parse(Source::Chrome, "a,b\n1,2\n".as_bytes()) else { panic!("parsed") };
+        let Err(err) = parse(Source::Chrome, "a,b\n1,2\n".as_bytes()) else {
+            panic!("parsed")
+        };
         assert!(format!("{err:#}").contains("does not look like"));
     }
 
@@ -581,7 +622,12 @@ mod tests {
             .collect();
         assert_eq!(
             dup,
-            [("GitHub", "github"), ("mail", "mail"), ("wifi", "wifi"), ("pin", "pin")]
+            [
+                ("GitHub", "github"),
+                ("mail", "mail"),
+                ("wifi", "wifi"),
+                ("pin", "pin")
+            ]
         );
     }
 }

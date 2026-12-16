@@ -30,6 +30,14 @@ async function provideVia(page, ap, args, fill) {
   return req.done;
 }
 
+/** Confirms a passkey-gated action on its /confirm page. */
+async function confirmVia(page, url) {
+  await page.goto(url);
+  await expect(page.getByRole("heading", { name: "Confirm" })).toBeVisible();
+  await page.getByRole("button", { name: "Confirm with passkey" }).click();
+  await expect(page.getByRole("heading", { name: "All set" })).toBeVisible();
+}
+
 async function unlockVia(page, ap, args, choose) {
   const unlock = await ap.run(["unlock", ...args]);
   expect(unlock.code, unlock.stderr).toBe(0);
@@ -138,11 +146,13 @@ test("longest unlock, backup passkey enrollment and removal", async ({ page }) =
     r = await ap.run(["status", "--json"]);
     expect(JSON.parse(r.stdout).expires_in_secs).toBeGreaterThan(71 * 3600);
 
-    // Enroll a backup on a second authenticator.
+    // Enroll a backup on a second authenticator; an enrolled passkey
+    // confirms it first.
+    const add = ap.start(["passkey", "add", "--label", "Backup", "--wait"]);
+    await confirmVia(page, await add.url);
     await first.remove();
     const backup = await virtualAuthenticator(page);
-    const add = ap.start(["passkey", "add", "--label", "Backup", "--wait"]);
-    await page.goto(await add.url);
+    await page.goto(await add.urlAt(1));
     await expect(page.getByRole("heading", { name: "Add a passkey" })).toBeVisible();
     await page.getByRole("button", { name: "Add passkey" }).click();
     await expect(page.getByRole("heading", { name: "All set" })).toBeVisible();
@@ -159,7 +169,9 @@ test("longest unlock, backup passkey enrollment and removal", async ({ page }) =
     expect(r.stdout).toBe("k-123");
     expect((await backup.credentials()).length).toBe(1);
 
-    r = await ap.run(["passkey", "remove", "Primary"]);
+    const remove = ap.start(["passkey", "remove", "Primary"]);
+    await confirmVia(page, await remove.url);
+    r = await remove.done;
     expect(r.code, r.stderr).toBe(0);
     r = await ap.run(["passkey", "remove", "Backup"]);
     expect(r.code).not.toBe(0);
@@ -319,6 +331,87 @@ test("several links stay valid, also after going back in the same tab", async ({
     expect(r.code, r.stderr).toBe(0);
     r = await ap.run(["get", "SECOND"]);
     expect(r.stdout).toBe("two");
+  } finally {
+    await ap.cleanup();
+  }
+});
+
+/** An input of the vault form by the label text above it. */
+function vaultField(page, name) {
+  return page
+    .locator("label.field")
+    .filter({ has: page.locator("> span", { hasText: new RegExp(`^${name}$`) }) })
+    .locator("input, textarea");
+}
+
+test("vault page: open with passkey, add items, show and copy, confirm a closed one", async ({ page }) => {
+  const ap = await sandbox();
+  try {
+    await virtualAuthenticator(page);
+    await setupVault(page, ap);
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"], {
+      origin: `http://localhost:${ap.port}`,
+    });
+
+    // Without a link, the page offers the vaults this daemon knows.
+    await page.goto(`http://localhost:${ap.port}/vault`);
+    await page.getByRole("button", { name: /e2e/ }).click();
+    await page.getByRole("button", { name: "Open with passkey" }).click();
+
+    // A login with a generated-length password typed by hand.
+    await page.getByRole("button", { name: "New" }).click();
+    await vaultField(page, "Name").fill("web/github");
+    await vaultField(page, "URL").fill("https://github.com");
+    await vaultField(page, "Username").fill("octo");
+    await vaultField(page, "Password").fill("hunter2-pass");
+    await page.getByRole("button", { name: "Save" }).click();
+    await expect(page.getByRole("heading", { name: "web/github" })).toBeVisible();
+    await expect(page.locator(".vf", { hasText: "octo" })).toBeVisible();
+
+    const password = page.locator(".vf").filter({ hasText: /^Password/ });
+    await expect(password).toContainText("••••");
+    await password.getByRole("button", { name: "Show" }).click();
+    await expect(password).toContainText("hunter2-pass");
+    await password.getByRole("button", { name: "Hide" }).click();
+    await expect(password).not.toContainText("hunter2-pass");
+    await password.getByRole("button", { name: "Copy" }).click();
+    await expect(page.getByText("Password copied.")).toBeVisible();
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe("hunter2-pass");
+
+    // The generator fills the field; the value is never in the file.
+    await page.getByRole("button", { name: "Edit" }).click();
+    await page
+      .locator("label.field")
+      .filter({ has: page.locator("> span", { hasText: /^Password$/ }) })
+      .getByRole("button", { name: "Generate" })
+      .click();
+    const generated = await vaultField(page, "Password").inputValue();
+    expect(generated).toHaveLength(24);
+    await page.getByRole("button", { name: "Save" }).click();
+    await expect(page.getByRole("heading", { name: "web/github" })).toBeVisible();
+    expect(readFileSync(ap.vault, "utf8")).not.toContain(generated);
+
+    // Cards are closed to agents: reading one needs a person on /confirm.
+    await page.getByRole("button", { name: "New" }).click();
+    await page.getByRole("button", { name: "Card", exact: true }).click();
+    await vaultField(page, "Name").fill("bank/visa");
+    await vaultField(page, "Card number").fill("4111111111111111");
+    await page.getByRole("button", { name: "Save" }).click();
+    await expect(page.getByRole("heading", { name: "bank/visa" })).toBeVisible();
+    await expect(page.getByText("Agents cannot read this item")).toBeVisible();
+
+    await unlockVia(page, ap, []);
+    const denied = await ap.run(["get", "bank/visa", "--field", "number"]);
+    expect(denied.code).not.toBe(0);
+    const get = ap.start(["get", "bank/visa", "--field", "number", "--reveal"]);
+    await page.goto(await get.url);
+    await expect(page.getByRole("heading", { name: "Confirm" })).toBeVisible();
+    await expect(page.getByText("Show bank/visa from vault e2e")).toBeVisible();
+    await page.getByRole("button", { name: "Confirm with passkey" }).click();
+    await expect(page.getByRole("heading", { name: "All set" })).toBeVisible();
+    const res = await get.done;
+    expect(res.code, res.stderr).toBe(0);
+    expect(res.stdout.trim()).toBe("4111111111111111");
   } finally {
     await ap.cleanup();
   }

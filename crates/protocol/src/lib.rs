@@ -104,6 +104,29 @@ pub enum EditOp {
         from: String,
         to: String,
     },
+    /// Type and plain-text metadata of an item, created if needed. `None`
+    /// keeps a value, an empty string clears it.
+    Meta {
+        key: String,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        username: Option<String>,
+        #[serde(default)]
+        labels: Option<Vec<String>>,
+    },
+    /// Sets one encrypted field of an item (`value: None` removes it). An
+    /// item must keep at least one field.
+    Field {
+        key: String,
+        field: String,
+        #[serde(default)]
+        value: Option<String>,
+    },
 }
 
 impl std::fmt::Debug for EditOp {
@@ -120,6 +143,16 @@ impl std::fmt::Debug for EditOp {
             ),
             EditOp::Delete { key } => write!(f, "Delete({key})"),
             EditOp::Rename { from, to } => write!(f, "Rename({from} -> {to})"),
+            EditOp::Meta { key, .. } => write!(f, "Meta({key})"),
+            EditOp::Field { key, field, value } => write!(
+                f,
+                "Field({key}.{field}, {})",
+                if value.is_some() {
+                    "[REDACTED]"
+                } else {
+                    "removed"
+                }
+            ),
         }
     }
 }
@@ -137,6 +170,67 @@ pub struct EditResult {
     pub vault: VaultSummary,
 }
 
+/// Body of `POST /api/reveal`: shows one field of an item in the editor.
+/// Every reveal needs a fresh passkey assertion; its PRF output must open
+/// the vault the editor session belongs to.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct RevealRequest {
+    pub key: String,
+    pub field: String,
+    pub credential_id: String,
+    pub prf_output: String,
+    /// For a TOTP secret: return the current one-time code instead.
+    #[serde(default)]
+    pub code: bool,
+}
+
+impl std::fmt::Debug for RevealRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RevealRequest({}.{}, [REDACTED])", self.key, self.field)
+    }
+}
+
+/// Response of `POST /api/reveal`.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct RevealResult {
+    pub value: String,
+    /// Seconds the one-time code stays valid (codes only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_secs: Option<u64>,
+}
+
+impl std::fmt::Debug for RevealResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RevealResult([REDACTED])")
+    }
+}
+
+/// A vault the daemon has worked with, offered on the `/vault` page.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnownVault {
+    pub name: String,
+    pub path: String,
+    pub secret_count: usize,
+}
+
+/// Body of `POST /api/vaults/open`: starts an editor session for a known
+/// vault (the page then asks for the passkey).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OpenVault {
+    pub path: String,
+}
+
+/// Response of `POST /api/vaults/open`.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct OpenedVault {
+    pub token: String,
+}
+
+impl std::fmt::Debug for OpenedVault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OpenedVault([REDACTED])")
+    }
+}
 /// Parameters for registering a passkey with the PRF extension.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RegisterInfo {
@@ -180,11 +274,26 @@ pub struct VaultSummary {
     pub secrets: Vec<SecretSummary>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct SecretSummary {
     pub key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Item type: secret, login, card, note or totp (missing: secret).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    /// Names of the encrypted fields (never their values).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<String>,
+    /// Whether agents may use the item ("use" or "none").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -309,6 +418,17 @@ mod tests {
             description: None,
         };
         assert!(!format!("{op:?}").contains("hunter2"));
+        let field = EditOp::Field {
+            key: "K".into(),
+            field: "password".into(),
+            value: Some("hunter2".into()),
+        };
+        assert!(!format!("{field:?}").contains("hunter2"));
+        let shown = RevealResult {
+            value: "hunter2".into(),
+            valid_secs: None,
+        };
+        assert!(!format!("{shown:?}").contains("hunter2"));
     }
 
     #[test]

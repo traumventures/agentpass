@@ -1,0 +1,800 @@
+//! The `/vault` page: a password manager view over one vault. Lists items
+//! with their plain-text metadata; every shown or copied field costs a fresh
+//! passkey assertion, and only the daemon decrypts.
+
+use std::collections::BTreeMap;
+
+use agentpass_protocol::{EditInfo, EditOp, FlowCompletion, FlowInfo, KnownVault, SecretSummary};
+use yew::prelude::*;
+
+use crate::{api, webauthn};
+
+/// Item types and their encrypted fields, in display order. The first one is
+/// the main field (what `agentpass get` returns).
+const KINDS: &[(&str, &str, &[&str])] = &[
+    ("login", "Login", &["password", "totp", "note"]),
+    (
+        "card",
+        "Card",
+        &["number", "cvc", "expiry", "cardholder", "note"],
+    ),
+    ("note", "Note", &["note"]),
+    ("totp", "One-time code", &["totp"]),
+    ("secret", "Secret", &["value"]),
+];
+
+fn kind_label(kind: &str) -> &'static str {
+    KINDS
+        .iter()
+        .find(|(k, ..)| *k == kind)
+        .map_or("Secret", |(_, l, _)| l)
+}
+
+fn kind_fields(kind: &str) -> &'static [&'static str] {
+    KINDS
+        .iter()
+        .find(|(k, ..)| *k == kind)
+        .map_or(&["value"], |(.., f)| f)
+}
+
+fn field_label(field: &str) -> String {
+    match field {
+        "totp" => "One-time code".into(),
+        "cvc" => "CVC".into(),
+        "number" => "Card number".into(),
+        "cardholder" => "Cardholder".into(),
+        "expiry" => "Expiry".into(),
+        other => {
+            let mut c = other.chars();
+            c.next()
+                .map(|f| f.to_uppercase().chain(c).collect())
+                .unwrap_or_default()
+        }
+    }
+}
+
+fn kind_of(s: &SecretSummary) -> &str {
+    s.kind.as_deref().unwrap_or("secret")
+}
+
+fn input_value(e: &InputEvent) -> String {
+    if let Some(i) = e.target_dyn_into::<web_sys::HtmlInputElement>() {
+        i.value()
+    } else if let Some(t) = e.target_dyn_into::<web_sys::HtmlTextAreaElement>() {
+        t.value()
+    } else {
+        String::new()
+    }
+}
+
+/// The token of the editor session, kept in this history entry so a reload
+/// stays signed in (the session itself expires in the daemon).
+fn keep_token(token: &str) {
+    if let Some(h) = web_sys::window().and_then(|w| w.history().ok()) {
+        let _ =
+            h.replace_state_with_url(&wasm_bindgen::JsValue::from_str(token), "", Some("/vault"));
+    }
+}
+
+async fn copy(text: &str) -> Result<(), String> {
+    let clip = web_sys::window()
+        .ok_or("no window")?
+        .navigator()
+        .clipboard();
+    wasm_bindgen_futures::JsFuture::from(clip.write_text(text))
+        .await
+        .map(|_| ())
+        .map_err(|_| {
+            "The browser did not allow copying. Show the value and copy it by hand.".into()
+        })
+}
+
+/// A random password from `set`, without modulo bias.
+pub fn generate(len: usize, symbols: bool) -> String {
+    const ALNUM: &str = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+    const SYMBOLS: &str = "-_.:!?#%+=@";
+    let set: Vec<char> = ALNUM
+        .chars()
+        .chain(SYMBOLS.chars().filter(|_| symbols))
+        .collect();
+    let limit = 256 - 256 % set.len();
+    let crypto = web_sys::window().and_then(|w| w.crypto().ok());
+    let mut out = String::with_capacity(len);
+    let mut buf = [0u8; 64];
+    while out.len() < len {
+        let Some(c) = &crypto else { break };
+        if c.get_random_values_with_u8_array(&mut buf).is_err() {
+            break;
+        }
+        for b in buf {
+            if (b as usize) < limit && out.len() < len {
+                out.push(set[b as usize % set.len()]);
+            }
+        }
+    }
+    out
+}
+
+#[derive(Properties, PartialEq)]
+pub struct VaultPageProps {
+    pub token: Option<String>,
+}
+
+#[derive(Clone, PartialEq)]
+enum Stage {
+    Loading,
+    Pick(Vec<KnownVault>),
+    Locked(Box<EditInfo>, String),
+    Open(Box<EditInfo>, String),
+    Fatal(String),
+}
+
+#[function_component(VaultPage)]
+pub fn vault_page(props: &VaultPageProps) -> Html {
+    let stage = use_state(|| Stage::Loading);
+    let busy = use_state(|| false);
+    let error = use_state(|| None::<String>);
+
+    let load = {
+        let stage = stage.clone();
+        Callback::from(move |token: String| {
+            let stage = stage.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                match api::flow_info(&token).await {
+                    Ok(FlowInfo::Edit(info)) => stage.set(Stage::Locked(Box::new(info), token)),
+                    Ok(_) => stage.set(Stage::Fatal("This link is not a vault link.".into())),
+                    Err(_) => stage.set(match api::vaults().await {
+                        Ok(list) => Stage::Pick(list),
+                        Err(e) => Stage::Fatal(e),
+                    }),
+                }
+            });
+        })
+    };
+
+    {
+        let (stage, load) = (stage.clone(), load.clone());
+        let token = props.token.clone();
+        use_effect_with((), move |_| match token {
+            Some(t) => load.emit(t),
+            None => wasm_bindgen_futures::spawn_local(async move {
+                stage.set(match api::vaults().await {
+                    Ok(list) => Stage::Pick(list),
+                    Err(e) => Stage::Fatal(e),
+                });
+            }),
+        });
+    }
+
+    match &*stage {
+        Stage::Loading => html! { <p class="muted">{ "Loading…" }</p> },
+        Stage::Fatal(e) => html! {
+            <>
+                <h1>{ "Vault not available" }</h1>
+                <p class="error">{ e }</p>
+            </>
+        },
+        Stage::Pick(list) => {
+            let rows = list.iter().map(|v| {
+                let onclick = {
+                    let (load, error, path) = (load.clone(), error.clone(), v.path.clone());
+                    Callback::from(move |_: MouseEvent| {
+                        let (load, error, path) = (load.clone(), error.clone(), path.clone());
+                        wasm_bindgen_futures::spawn_local(async move {
+                            match api::open_vault(&path).await {
+                                Ok(token) => {
+                                    keep_token(&token);
+                                    load.emit(token);
+                                }
+                                Err(e) => error.set(Some(e)),
+                            }
+                        });
+                    })
+                };
+                html! {
+                    <button class="vault-pick" {onclick}>
+                        <strong>{ &v.name }</strong>
+                        <span class="muted">{ format!("{} items", v.secret_count) }</span>
+                        <code>{ &v.path }</code>
+                    </button>
+                }
+            });
+            html! {
+                <>
+                    <h1>{ "Vaults" }</h1>
+                    if list.is_empty() {
+                        <p class="muted">{ "No vault yet. Create one with " }<code>{ "agentpass init" }</code>{ "." }</p>
+                    } else {
+                        <p>{ "Choose a vault. You confirm with your passkey next." }</p>
+                        <div class="vault-list">{ for rows }</div>
+                    }
+                    if let Some(e) = &*error { <p class="error" role="alert">{ e }</p> }
+                </>
+            }
+        }
+        Stage::Locked(info, token) => {
+            let onclick = {
+                let (stage, busy, error) = (stage.clone(), busy.clone(), error.clone());
+                let (info, token) = (info.clone(), token.clone());
+                Callback::from(move |_: MouseEvent| {
+                    busy.set(true);
+                    error.set(None);
+                    let (stage, busy, error, info, token) = (
+                        stage.clone(),
+                        busy.clone(),
+                        error.clone(),
+                        info.clone(),
+                        token.clone(),
+                    );
+                    wasm_bindgen_futures::spawn_local(async move {
+                        let r = async {
+                            let out = webauthn::evaluate(&*info).await?;
+                            api::complete(
+                                &token,
+                                &FlowCompletion::EditAuth {
+                                    credential_id: out.credential_id,
+                                    prf_output: out.prf_output,
+                                },
+                            )
+                            .await
+                        }
+                        .await;
+                        busy.set(false);
+                        match r {
+                            Ok(_) => stage.set(Stage::Open(info, token)),
+                            Err(e) => error.set(Some(e)),
+                        }
+                    });
+                })
+            };
+            html! {
+                <>
+                    <h1>{ &info.vault.name }</h1>
+                    <p>{ "Confirm with your passkey to open the vault. Each value you show or copy asks for the passkey again." }</p>
+                    if let Some(e) = &*error { <p class="error" role="alert">{ e }</p> }
+                    <button class="primary" {onclick} disabled={*busy}>
+                        { if *busy { "Waiting for passkey…" } else { "Open with passkey" } }
+                    </button>
+                    <p class="hint muted">{ "Opening the vault here does not unlock it for agents." }</p>
+                </>
+            }
+        }
+        Stage::Open(info, token) => html! {
+            <VaultView info={(**info).clone()} token={token.clone()} />
+        },
+    }
+}
+
+#[derive(Clone, PartialEq)]
+enum Sel {
+    None,
+    Item(String),
+    New,
+    Edit(String),
+}
+
+#[derive(Properties, PartialEq)]
+struct ViewProps {
+    info: EditInfo,
+    token: String,
+}
+
+#[function_component(VaultView)]
+fn vault_view(props: &ViewProps) -> Html {
+    let vault = use_state(|| props.info.vault.clone());
+    let query = use_state(String::new);
+    let sel = use_state(|| Sel::None);
+    let shown = use_state(BTreeMap::<String, (String, Option<u64>)>::new);
+    let busy = use_state(|| None::<String>);
+    let error = use_state(|| None::<String>);
+    let notice = use_state(|| None::<String>);
+
+    let select = {
+        let (sel, shown, error, notice) =
+            (sel.clone(), shown.clone(), error.clone(), notice.clone());
+        Callback::from(move |s: Sel| {
+            shown.set(BTreeMap::new());
+            error.set(None);
+            notice.set(None);
+            sel.set(s);
+        })
+    };
+
+    // Show (copy = false) or copy one field; each costs a passkey touch.
+    let reveal = {
+        let (shown, busy, error, notice) =
+            (shown.clone(), busy.clone(), error.clone(), notice.clone());
+        let (info, token) = (props.info.clone(), props.token.clone());
+        Callback::from(move |(key, field, copy_it): (String, String, bool)| {
+            if busy.is_some() {
+                return;
+            }
+            busy.set(Some(field.clone()));
+            error.set(None);
+            notice.set(None);
+            let (shown, busy, error, notice, info, token) = (
+                shown.clone(),
+                busy.clone(),
+                error.clone(),
+                notice.clone(),
+                info.clone(),
+                token.clone(),
+            );
+            wasm_bindgen_futures::spawn_local(async move {
+                let r = async {
+                    let out = webauthn::evaluate(&info).await?;
+                    let res = api::reveal(&token, &key, &field, out, field == "totp").await?;
+                    if copy_it {
+                        copy(&res.value).await?;
+                        Ok(None)
+                    } else {
+                        Ok(Some(res))
+                    }
+                }
+                .await;
+                busy.set(None);
+                match r {
+                    Ok(Some(res)) => {
+                        let mut m = (*shown).clone();
+                        m.insert(field, (res.value, res.valid_secs));
+                        shown.set(m);
+                    }
+                    Ok(None) => notice.set(Some(format!("{} copied.", field_label(&field)))),
+                    Err(e) => error.set(Some(e)),
+                }
+            });
+        })
+    };
+
+    let hide = {
+        let shown = shown.clone();
+        Callback::from(move |field: String| {
+            let mut m = (*shown).clone();
+            m.remove(&field);
+            shown.set(m);
+        })
+    };
+
+    let save = {
+        let (vault, select, error, notice) =
+            (vault.clone(), select.clone(), error.clone(), notice.clone());
+        let token = props.token.clone();
+        Callback::from(move |(ops, next): (Vec<EditOp>, Sel)| {
+            let (vault, select, error, notice, token) = (
+                vault.clone(),
+                select.clone(),
+                error.clone(),
+                notice.clone(),
+                token.clone(),
+            );
+            wasm_bindgen_futures::spawn_local(async move {
+                match api::edit(&token, ops).await {
+                    Ok(res) => {
+                        vault.set(res.vault);
+                        select.emit(next);
+                        notice.set(Some(res.message));
+                    }
+                    Err(e) => error.set(Some(e)),
+                }
+            });
+        })
+    };
+
+    let q = query.to_lowercase();
+    let items: Vec<&SecretSummary> = vault
+        .secrets
+        .iter()
+        .filter(|s| {
+            q.is_empty()
+                || s.key.to_lowercase().contains(&q)
+                || s.url
+                    .as_deref()
+                    .is_some_and(|u| u.to_lowercase().contains(&q))
+                || s.username
+                    .as_deref()
+                    .is_some_and(|u| u.to_lowercase().contains(&q))
+                || s.labels.iter().any(|l| l.to_lowercase().contains(&q))
+        })
+        .collect();
+
+    let list = items.iter().map(|s| {
+        let active = matches!(&*sel, Sel::Item(k) | Sel::Edit(k) if *k == s.key);
+        let onclick = {
+            let (select, key) = (select.clone(), s.key.clone());
+            Callback::from(move |_: MouseEvent| select.emit(Sel::Item(key.clone())))
+        };
+        let sub = s
+            .username
+            .clone()
+            .or_else(|| s.url.clone())
+            .unwrap_or_else(|| kind_label(kind_of(s)).to_owned());
+        html! {
+            <button class={classes!("vault-row", active.then_some("active"))} {onclick}>
+                <span class="kind">{ kind_label(kind_of(s)) }</span>
+                <strong>{ &s.key }</strong>
+                <small class="muted">{ sub }</small>
+            </button>
+        }
+    });
+
+    let oninput = {
+        let query = query.clone();
+        Callback::from(move |e: InputEvent| query.set(input_value(&e)))
+    };
+    let onnew = {
+        let select = select.clone();
+        Callback::from(move |_: MouseEvent| select.emit(Sel::New))
+    };
+
+    let find = |k: &str| vault.secrets.iter().find(|s| s.key == k).cloned();
+    let detail = match &*sel {
+        Sel::None => html! { <p class="muted">{ "Choose an item or create a new one." }</p> },
+        Sel::New => html! {
+            <ItemForm existing={None::<SecretSummary>} on_save={save.clone()} on_cancel={select.reform(|_| Sel::None)} />
+        },
+        Sel::Edit(k) => match find(k) {
+            Some(s) => html! {
+                <ItemForm existing={Some(s)} on_save={save.clone()}
+                    on_cancel={ { let k = k.clone(); select.reform(move |_| Sel::Item(k.clone())) } } />
+            },
+            None => html! {},
+        },
+        Sel::Item(k) => match find(k) {
+            Some(s) => html! {
+                <ItemDetail item={s} shown={(*shown).clone()} busy={(*busy).clone()}
+                    reveal={reveal.clone()} hide={hide.clone()}
+                    on_edit={ { let k = k.clone(); select.reform(move |_| Sel::Edit(k.clone())) } }
+                    on_delete={ { let (save, k) = (save.clone(), k.clone());
+                        Callback::from(move |_| save.emit((vec![EditOp::Delete { key: k.clone() }], Sel::None))) } } />
+            },
+            None => html! {},
+        },
+    };
+
+    html! {
+        <div class="vault-app">
+            <aside class="vault-side">
+                <div class="vault-head">
+                    <strong>{ &vault.name }</strong>
+                    <button class="primary small" onclick={onnew}>{ "New" }</button>
+                </div>
+                <input class="vault-search" type="search" placeholder="Search" value={(*query).clone()} {oninput} />
+                <div class="vault-items">{ for list }</div>
+            </aside>
+            <section class="vault-detail">
+                if let Some(e) = &*error { <p class="error" role="alert">{ e }</p> }
+                if let Some(n) = &*notice { <p class="notice">{ n }</p> }
+                { detail }
+            </section>
+        </div>
+    }
+}
+
+#[derive(Properties, PartialEq)]
+struct DetailProps {
+    item: SecretSummary,
+    shown: BTreeMap<String, (String, Option<u64>)>,
+    busy: Option<String>,
+    reveal: Callback<(String, String, bool)>,
+    hide: Callback<String>,
+    on_edit: Callback<()>,
+    on_delete: Callback<()>,
+}
+
+#[function_component(ItemDetail)]
+fn item_detail(p: &DetailProps) -> Html {
+    let s = &p.item;
+    let confirm_delete = use_state(|| false);
+    let plain = |label: &str, value: Option<&String>| match value {
+        Some(v) if !v.is_empty() => html! {
+            <div class="vf"><span class="muted">{ label }</span><span class="vf-value">{ v }</span></div>
+        },
+        _ => html! {},
+    };
+    let fields = s.fields.iter().map(|f| {
+        let waiting = p.busy.as_deref() == Some(f.as_str());
+        let value = p.shown.get(f);
+        let show = {
+            let (r, k, f) = (p.reveal.clone(), s.key.clone(), f.clone());
+            Callback::from(move |_: MouseEvent| r.emit((k.clone(), f.clone(), false)))
+        };
+        let copy_it = {
+            let (r, k, f) = (p.reveal.clone(), s.key.clone(), f.clone());
+            Callback::from(move |_: MouseEvent| r.emit((k.clone(), f.clone(), true)))
+        };
+        let hide = {
+            let (h, f) = (p.hide.clone(), f.clone());
+            Callback::from(move |_: MouseEvent| h.emit(f.clone()))
+        };
+        let label = field_label(f);
+        html! {
+            <div class="vf">
+                <span class="muted">{ label }</span>
+                <span class={classes!("vf-value", "secret", value.is_none().then_some("masked"))}>
+                    { match value {
+                        Some((v, Some(secs))) => format!("{v} · {secs}s"),
+                        Some((v, None)) => v.clone(),
+                        None if waiting => "Waiting for passkey…".into(),
+                        None => "••••••••".into(),
+                    } }
+                </span>
+                <span class="vf-actions">
+                    if value.is_some() {
+                        <button class="btn ghost" onclick={hide}>{ "Hide" }</button>
+                    } else {
+                        <button class="btn ghost" onclick={show} disabled={p.busy.is_some()}>
+                            { if f == "totp" { "Show code" } else { "Show" } }
+                        </button>
+                    }
+                    <button class="btn ghost" onclick={copy_it} disabled={p.busy.is_some()}>{ "Copy" }</button>
+                </span>
+            </div>
+        }
+    });
+    let ondelete = {
+        let (c, d) = (confirm_delete.clone(), p.on_delete.clone());
+        Callback::from(move |_: MouseEvent| {
+            if *c {
+                d.emit(());
+            } else {
+                c.set(true);
+            }
+        })
+    };
+    html! {
+        <div class="vault-item">
+            <div class="vault-title">
+                <div>
+                    <span class="kind">{ kind_label(kind_of(s)) }</span>
+                    <h2>{ &s.key }</h2>
+                </div>
+                <span class="actions">
+                    <button class="btn" onclick={p.on_edit.reform(|_| ())}>{ "Edit" }</button>
+                    <button class="btn danger" onclick={ondelete}>
+                        { if *confirm_delete { "Really delete" } else { "Delete" } }
+                    </button>
+                </span>
+            </div>
+            { plain("URL", s.url.as_ref()) }
+            { plain("Username", s.username.as_ref()) }
+            { plain("Description", s.description.as_ref()) }
+            if !s.labels.is_empty() { { plain("Labels", Some(&s.labels.join(", "))) } }
+            { for fields }
+            <p class="hint muted">
+                { match s.agents.as_deref() {
+                    Some("use") => "Agents may use this item while the vault is unlocked.",
+                    _ => "Agents cannot read this item; it is only shown here.",
+                } }
+            </p>
+        </div>
+    }
+}
+
+#[derive(Properties, PartialEq)]
+struct FormProps {
+    existing: Option<SecretSummary>,
+    on_save: Callback<(Vec<EditOp>, Sel)>,
+    on_cancel: Callback<()>,
+}
+
+#[function_component(ItemForm)]
+fn item_form(p: &FormProps) -> Html {
+    let ex = p.existing.clone().unwrap_or_default();
+    let is_new = p.existing.is_none();
+    let kind = use_state(|| {
+        if is_new {
+            "login".to_owned()
+        } else {
+            kind_of(&ex).to_owned()
+        }
+    });
+    let name = use_state(|| ex.key.clone());
+    let url = use_state(|| ex.url.clone().unwrap_or_default());
+    let user = use_state(|| ex.username.clone().unwrap_or_default());
+    let desc = use_state(|| ex.description.clone().unwrap_or_default());
+    let labels = use_state(|| ex.labels.join(", "));
+    let values = use_state(BTreeMap::<String, String>::new);
+    let removed = use_state(Vec::<String>::new);
+    let gen_len = use_state(|| 24usize);
+    let gen_symbols = use_state(|| true);
+    let error = use_state(|| None::<String>);
+
+    let text = |state: &UseStateHandle<String>| {
+        let state = state.clone();
+        Callback::from(move |e: InputEvent| state.set(input_value(&e)))
+    };
+
+    // Existing fields of another type stay editable, so nothing is lost.
+    let mut fields: Vec<String> = kind_fields(&kind).iter().map(|f| (*f).to_owned()).collect();
+    for f in &ex.fields {
+        if !fields.contains(f) {
+            fields.push(f.clone());
+        }
+    }
+    let field_rows = fields.iter().map(|f| {
+        let stored = ex.fields.contains(f);
+        let gone = removed.contains(f);
+        let value = values.get(f).cloned().unwrap_or_default();
+        let oninput = {
+            let (values, f) = (values.clone(), f.clone());
+            Callback::from(move |e: InputEvent| {
+                let mut m = (*values).clone();
+                m.insert(f.clone(), input_value(&e));
+                values.set(m);
+            })
+        };
+        let toggle = {
+            let (removed, f) = (removed.clone(), f.clone());
+            Callback::from(move |_: MouseEvent| {
+                let mut r = (*removed).clone();
+                if let Some(i) = r.iter().position(|x| *x == f) {
+                    r.remove(i);
+                } else {
+                    r.push(f.clone());
+                }
+                removed.set(r);
+            })
+        };
+        let generate_it = {
+            let (values, f, len, sym) = (values.clone(), f.clone(), *gen_len, *gen_symbols);
+            Callback::from(move |_: MouseEvent| {
+                let mut m = (*values).clone();
+                m.insert(f.clone(), generate(len, sym));
+                values.set(m);
+            })
+        };
+        let placeholder = if stored { "unchanged" } else { "" };
+        let is_password = f == "password" || f == "value";
+        html! {
+            <label class="field">
+                <span>{ field_label(f) }</span>
+                if gone {
+                    <small class="muted">{ "Will be removed." }</small>
+                } else if f == "note" {
+                    <textarea rows="4" {placeholder} value={value.clone()} {oninput} />
+                } else {
+                    <input type="text" autocomplete="off" spellcheck="false" {placeholder}
+                        class={classes!(is_password.then_some("mono"))} value={value.clone()} {oninput} />
+                }
+                <span class="vf-actions">
+                    if is_password && !gone {
+                        <button type="button" class="btn ghost" onclick={generate_it}>{ "Generate" }</button>
+                    }
+                    if stored {
+                        <button type="button" class="btn ghost" onclick={toggle}>
+                            { if gone { "Keep" } else { "Remove" } }
+                        </button>
+                    }
+                </span>
+            </label>
+        }
+    });
+
+    let onsubmit = {
+        let (kind, name, url, user, desc, labels, values, removed, error) = (
+            kind.clone(),
+            name.clone(),
+            url.clone(),
+            user.clone(),
+            desc.clone(),
+            labels.clone(),
+            values.clone(),
+            removed.clone(),
+            error.clone(),
+        );
+        let (on_save, ex) = (p.on_save.clone(), ex.clone());
+        Callback::from(move |e: SubmitEvent| {
+            e.prevent_default();
+            let key = name.trim().to_owned();
+            if key.is_empty() {
+                error.set(Some("The item needs a name.".into()));
+                return;
+            }
+            let plain = matches!(kind.as_str(), "login" | "totp");
+            let mut ops = Vec::new();
+            if !is_new && key != ex.key {
+                ops.push(EditOp::Rename {
+                    from: ex.key.clone(),
+                    to: key.clone(),
+                });
+            }
+            ops.push(EditOp::Meta {
+                key: key.clone(),
+                kind: Some((*kind).clone()),
+                description: Some(desc.trim().to_owned()),
+                url: plain.then(|| url.trim().to_owned()),
+                username: plain.then(|| user.trim().to_owned()),
+                labels: Some(
+                    labels
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .map(str::to_owned)
+                        .collect(),
+                ),
+            });
+            for (f, v) in values.iter() {
+                if !v.is_empty() && !removed.contains(f) {
+                    ops.push(EditOp::Field {
+                        key: key.clone(),
+                        field: f.clone(),
+                        value: Some(v.clone()),
+                    });
+                }
+            }
+            for f in removed.iter() {
+                ops.push(EditOp::Field {
+                    key: key.clone(),
+                    field: f.clone(),
+                    value: None,
+                });
+            }
+            error.set(None);
+            on_save.emit((ops, Sel::Item(key)));
+        })
+    };
+
+    let kinds = KINDS.iter().map(|(k, label, _)| {
+        let onclick = {
+            let kind = kind.clone();
+            Callback::from(move |_: MouseEvent| kind.set((*k).to_owned()))
+        };
+        html! {
+            <button type="button" class={classes!("chip", (*kind == *k).then_some("active"))} {onclick}>{ *label }</button>
+        }
+    });
+    let has_plain = matches!(kind.as_str(), "login" | "totp");
+    let onlen = {
+        let gen_len = gen_len.clone();
+        Callback::from(move |e: InputEvent| {
+            if let Ok(n) = input_value(&e).parse::<usize>() {
+                gen_len.set(n.clamp(8, 128));
+            }
+        })
+    };
+    let onsym = {
+        let gen_symbols = gen_symbols.clone();
+        Callback::from(move |_: MouseEvent| gen_symbols.set(!*gen_symbols))
+    };
+
+    html! {
+        <form class="vault-form" {onsubmit}>
+            <h2>{ if is_new { "New item" } else { "Edit item" } }</h2>
+            <div class="chips">{ for kinds }</div>
+            <label class="field">
+                <span>{ "Name" }</span>
+                <input type="text" spellcheck="false" placeholder="e.g. web/github" value={(*name).clone()} oninput={text(&name)} />
+            </label>
+            if has_plain {
+                <label class="field">
+                    <span>{ "URL" }</span>
+                    <input type="text" spellcheck="false" value={(*url).clone()} oninput={text(&url)} />
+                </label>
+                <label class="field">
+                    <span>{ "Username" }</span>
+                    <input type="text" spellcheck="false" autocomplete="off" value={(*user).clone()} oninput={text(&user)} />
+                </label>
+            }
+            { for field_rows }
+            <div class="gen">
+                <span class="muted">{ "Generator" }</span>
+                <input type="number" min="8" max="128" value={gen_len.to_string()} oninput={onlen} />
+                <label class="check"><input type="checkbox" checked={*gen_symbols} onclick={onsym} />{ "Symbols" }</label>
+            </div>
+            <label class="field">
+                <span>{ "Description" }</span>
+                <input type="text" value={(*desc).clone()} oninput={text(&desc)} />
+            </label>
+            <label class="field">
+                <span>{ "Labels" }</span>
+                <input type="text" placeholder="comma separated" value={(*labels).clone()} oninput={text(&labels)} />
+            </label>
+            if let Some(e) = &*error { <p class="error" role="alert">{ e }</p> }
+            <div class="actions">
+                <button type="submit" class="primary small">{ "Save" }</button>
+                <button type="button" class="btn ghost" onclick={p.on_cancel.reform(|_| ())}>{ "Cancel" }</button>
+            </div>
+            <p class="hint muted">{ "Name, URL, username, description and labels are stored in plain text; all fields above are encrypted." }</p>
+        </form>
+    }
+}

@@ -8,6 +8,7 @@ mod api;
 mod duration;
 mod editor;
 mod tree;
+mod vault;
 mod webauthn;
 
 use agentpass_protocol::{
@@ -404,6 +405,28 @@ fn confirm(props: &ConfirmProps) -> Html {
     }
 }
 
+/// The password manager page; it starts its own editor session when opened
+/// without a link.
+#[function_component(VaultRoot)]
+fn vault_root() -> Html {
+    let token = use_state(take_token);
+    html! {
+        <main class="vault-main">
+            <header class="brand">
+                <span class="dot" aria-hidden="true"></span>
+                <b>{ "agentpass" }</b>
+                <span>{ "· vault" }</span>
+            </header>
+            <section class="card">
+                <vault::VaultPage token={(*token).clone()} />
+            </section>
+            <footer class="muted">
+                { "served by your local agentpass daemon · values are decrypted only there, one passkey touch at a time" }
+            </footer>
+        </main>
+    }
+}
+
 fn main() {
     // A new link in the same tab only changes the fragment, and going back
     // or forward between such entries stays in this document: start over.
@@ -417,5 +440,12 @@ fn main() {
         window.set_onpopstate(Some(wasm_bindgen::JsCast::unchecked_ref(reload.as_ref())));
         reload.forget();
     }
-    yew::Renderer::<App>::new().render();
+    let path = web_sys::window()
+        .and_then(|w| w.location().pathname().ok())
+        .unwrap_or_default();
+    if path == "/vault" {
+        yew::Renderer::<VaultRoot>::new().render();
+    } else {
+        yew::Renderer::<App>::new().render();
+    }
 }

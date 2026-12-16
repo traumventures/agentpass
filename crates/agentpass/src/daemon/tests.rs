@@ -7,6 +7,7 @@ fn daemon() -> Daemon {
         port: 1,
         last_activity: Mutex::new(Instant::now()),
         shutdown: tokio::sync::Notify::new(),
+        known: None,
     }
 }
 
@@ -780,4 +781,81 @@ fn edits_by_hand_wait_for_a_person_to_accept_them() {
     confirm(&d, &path, &prf, ConfirmAction::AcceptVault).unwrap();
     confirm(&d, &path, &prf, ConfirmAction::AcceptItems { keys: vec![] }).unwrap();
     assert_eq!(verify(&d, &path), (true, vec![]));
+}
+
+#[test]
+fn the_vault_page_shows_each_field_only_with_a_passkey() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = daemon();
+    d.known = Some(dir.path().join("known-vaults"));
+    let prf = [7u8; 32];
+    let path = setup_vault(&d, dir.path(), &prf);
+    let shown = path.display().to_string();
+    assert_eq!(d.known_vaults().len(), 1);
+    assert!(d.open_vault("/elsewhere.agentpass.toml").is_err());
+    let token = d.open_vault(&shown).unwrap();
+
+    let reveal = |prf: &[u8; 32], key: &str, field: &str, code: bool| {
+        d.reveal(
+            &token,
+            proto::RevealRequest {
+                key: key.into(),
+                field: field.into(),
+                credential_id: CRED.into(),
+                prf_output: crypto::b64url(prf),
+                code,
+            },
+        )
+    };
+    assert!(
+        reveal(&prf, "web/GitHub", "password", false).is_err(),
+        "editor not open yet"
+    );
+    d.complete_flow(
+        &token,
+        FlowCompletion::EditAuth {
+            credential_id: CRED.into(),
+            prf_output: crypto::b64url(&prf),
+        },
+    )
+    .unwrap();
+    let edit = |k: &str, f: &str, v: &str| proto::EditOp::Field {
+        key: k.into(),
+        field: f.into(),
+        value: Some(v.into()),
+    };
+    let result = d
+        .apply_edit(
+            &token,
+            vec![
+                proto::EditOp::Meta {
+                    key: "web/GitHub".into(),
+                    kind: Some("login".into()),
+                    description: None,
+                    url: Some("https://github.com".into()),
+                    username: Some("leo".into()),
+                    labels: None,
+                },
+                edit("web/GitHub", "password", "hunter2"),
+                edit("web/GitHub", "totp", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"),
+            ],
+        )
+        .unwrap();
+    let item = &result.vault.secrets[0];
+    assert_eq!(item.kind.as_deref(), Some("login"));
+    assert_eq!(item.username.as_deref(), Some("leo"));
+    assert_eq!(item.fields, vec!["password", "totp"]);
+    assert_eq!(item.agents.as_deref(), Some("use"));
+
+    assert!(
+        reveal(&[8u8; 32], "web/GitHub", "password", false).is_err(),
+        "wrong passkey"
+    );
+    let shown = reveal(&prf, "web/GitHub", "password", false).unwrap();
+    assert_eq!(shown.value, "hunter2");
+    assert_eq!(shown.valid_secs, None);
+    let code = reveal(&prf, "web/GitHub", "totp", true).unwrap();
+    assert_eq!(code.value.len(), 6);
+    assert!(code.valid_secs.is_some_and(|s| (1..=30).contains(&s)));
+    assert!(reveal(&prf, "web/GitHub", "nope", false).is_err());
 }

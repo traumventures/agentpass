@@ -12,7 +12,7 @@ use zeroize::Zeroize;
 
 use super::Fail;
 use crate::crypto::{self, PrivateKey};
-use crate::vault::{self, AgentAccess, Item, ItemType, Vault};
+use crate::vault::{self, AgentAccess, Item, ItemMeta, ItemType, MetaCheck, Vault};
 use agentpass_protocol::EditOp;
 
 fn invalid(msg: String) -> Fail {
@@ -33,11 +33,14 @@ fn clean_description(d: String) -> Option<String> {
 pub fn apply(v: &mut Vault, key: &PrivateKey, mut ops: Vec<EditOp>) -> Result<usize, Fail> {
     let result = apply_inner(v, key, &ops);
     for op in &mut ops {
-        if let EditOp::Put {
-            value: Some(value), ..
-        } = op
-        {
-            value.zeroize();
+        match op {
+            EditOp::Put {
+                value: Some(value), ..
+            }
+            | EditOp::Field {
+                value: Some(value), ..
+            } => value.zeroize(),
+            _ => {}
         }
     }
     result
@@ -131,10 +134,114 @@ fn apply_inner(v: &mut Vault, key: &PrivateKey, ops: &[EditOp]) -> Result<usize,
         }
     }
 
-    v.file.secrets = work;
+    let original = std::mem::replace(&mut v.file.secrets, work);
+    if let Err(e) = apply_details(v, key, ops, &original, trust) {
+        v.file.secrets = original;
+        return Err(e);
+    }
     v.settle(key)
         .map_err(|e| Fail::internal(format!("{e:#}")))?;
     Ok(ops.len())
+}
+
+/// Meta and field ops, in their order, on the vault after the puts. Every
+/// item they touch is resealed with the access agents had to it before (a
+/// new one: its type's default) and signed: the editor never changes what
+/// agents may read, and an unsigned change of URL or user would close it.
+fn apply_details(
+    v: &mut Vault,
+    key: &PrivateKey,
+    ops: &[EditOp],
+    original: &BTreeMap<String, Item>,
+    trust: bool,
+) -> Result<(), Fail> {
+    let fail = |k: &str, e: anyhow::Error| invalid(format!("{k}: {e:#}"));
+    let mut touched: BTreeMap<String, Option<AgentAccess>> = BTreeMap::new();
+    for op in ops {
+        let k = match op {
+            EditOp::Meta { key: k, .. } | EditOp::Field { key: k, .. } => k,
+            _ => continue,
+        };
+        check_name(k)?;
+        if !touched.contains_key(k) {
+            let access = match v.file.secrets.get(k) {
+                None => None,
+                Some(_) => match v.item_status(key, k).map_err(|e| fail(k, e))? {
+                    MetaCheck::Valid => Some(v.effective_access(key, k).map_err(|e| fail(k, e))?),
+                    MetaCheck::Missing if trust => {
+                        Some(v.effective_access(key, k).map_err(|e| fail(k, e))?)
+                    }
+                    _ if !original.contains_key(k) => None,
+                    _ => {
+                        return Err(invalid(format!(
+                            "{k} is unverified: check it with `agentpass verify` first"
+                        )))
+                    }
+                },
+            };
+            touched.insert(k.clone(), access);
+        }
+        match op {
+            EditOp::Meta {
+                kind,
+                description,
+                url,
+                username,
+                labels,
+                ..
+            } => {
+                let kind = kind
+                    .as_deref()
+                    .map(str::parse::<ItemType>)
+                    .transpose()
+                    .map_err(|e| fail(k, e))?;
+                let meta = ItemMeta {
+                    kind,
+                    description: description.clone(),
+                    url: url.clone(),
+                    username: username.clone(),
+                    labels: labels.clone(),
+                    agents: None,
+                };
+                v.set_meta(k, meta).map_err(|e| fail(k, e))?;
+            }
+            EditOp::Field {
+                field,
+                value: Some(val),
+                ..
+            } => {
+                if val.is_empty() {
+                    return Err(invalid(format!("{k}.{field}: the value is empty")));
+                }
+                v.set_field(k, field, val.as_bytes())
+                    .map_err(|e| fail(k, e))?;
+            }
+            EditOp::Field {
+                field, value: None, ..
+            } => {
+                v.file
+                    .secrets
+                    .get_mut(k)
+                    .and_then(|item| item.fields.remove(field))
+                    .ok_or_else(|| invalid(format!("{k} has no field {field:?}")))?;
+            }
+            _ => {}
+        }
+    }
+    for (k, access) in touched {
+        let item = v
+            .file
+            .secrets
+            .get(&k)
+            .ok_or_else(|| invalid(format!("{k}: no such secret")))?;
+        if item.fields.is_empty() {
+            return Err(invalid(format!("{k}: an item needs at least one field")));
+        }
+        let access = access.unwrap_or(item.kind.default_agents());
+        v.reseal_item(key, &k, access)
+            .map_err(|e| Fail::internal(format!("{k}: {e:#}")))?;
+    }
+    Ok(())
 }
 
 /// Gives `item` an id and reseals its version 1 values (bound to the name)
@@ -312,5 +419,90 @@ mod tests {
             to: "B".into(),
         }];
         assert!(apply(&mut v, &wrong, r).is_err());
+    }
+
+    fn meta(k: &str, kind: Option<&str>, url: Option<&str>) -> EditOp {
+        EditOp::Meta {
+            key: k.into(),
+            kind: kind.map(Into::into),
+            description: None,
+            url: url.map(Into::into),
+            username: None,
+            labels: None,
+        }
+    }
+
+    fn field(k: &str, f: &str, val: Option<&str>) -> EditOp {
+        EditOp::Field {
+            key: k.into(),
+            field: f.into(),
+            value: val.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn typed_items_are_created_and_signed() {
+        let (_d, mut v, key) = vault();
+        v.settle(&key).unwrap();
+        let ops = vec![
+            meta("web/GitHub", Some("login"), Some("https://github.com")),
+            field("web/GitHub", "password", Some("pw")),
+            field("web/GitHub", "totp", Some("GEZDGNBV")),
+            meta("cards/Visa", Some("card"), None),
+            field("cards/Visa", "number", Some("4111")),
+        ];
+        apply(&mut v, &key, ops).unwrap();
+        let gh = &v.file.secrets["web/GitHub"];
+        assert_eq!(gh.kind, ItemType::Login);
+        assert_eq!(gh.url.as_deref(), Some("https://github.com"));
+        assert_eq!(get(&v, &key, "web/GitHub"), "pw");
+        for k in ["web/GitHub", "cards/Visa"] {
+            assert_eq!(v.item_status(&key, k).unwrap(), MetaCheck::Valid, "{k}");
+        }
+        assert_eq!(
+            v.effective_access(&key, "web/GitHub").unwrap(),
+            AgentAccess::Use
+        );
+        assert_eq!(
+            v.effective_access(&key, "cards/Visa").unwrap(),
+            AgentAccess::None
+        );
+    }
+
+    #[test]
+    fn changing_metadata_keeps_access_and_signature() {
+        let (_d, mut v, key) = vault();
+        v.settle(&key).unwrap();
+        v.reseal_item(&key, "A", AgentAccess::None).unwrap();
+        let ops = vec![
+            meta("A", Some("login"), Some("https://a.example")),
+            field("A", "password", Some("new")),
+            field("A", "value", None),
+        ];
+        apply(&mut v, &key, ops).unwrap();
+        let a = &v.file.secrets["A"];
+        assert_eq!(a.kind, ItemType::Login);
+        assert!(!a.fields.contains_key("value"));
+        assert_eq!(get(&v, &key, "A"), "new");
+        assert_eq!(v.item_status(&key, "A").unwrap(), MetaCheck::Valid);
+        assert_eq!(v.effective_access(&key, "A").unwrap(), AgentAccess::None);
+    }
+
+    #[test]
+    fn invalid_detail_ops_change_nothing() {
+        let (_d, mut v, key) = vault();
+        v.settle(&key).unwrap();
+        let before = v.file.secrets.clone();
+        for ops in [
+            vec![meta("A", Some("bank"), None)],
+            vec![field("A", "value", None)],
+            vec![field("A", "nope", None)],
+            vec![field("A", "bad field", Some("x"))],
+            vec![meta("NEW", Some("note"), None)],
+            vec![put("A", Some("a2"), None), field("A", "x", Some(""))],
+        ] {
+            assert!(apply(&mut v, &key, ops).is_err());
+            assert_eq!(v.file.secrets, before);
+        }
     }
 }

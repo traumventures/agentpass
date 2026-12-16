@@ -635,14 +635,27 @@ fn imports_a_bitwarden_export_once() {
     let file = csv.to_str().unwrap();
 
     let out = sb.run(&["import", "--from", "bitwarden", file, "--dry-run"], None);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let preview = String::from_utf8_lossy(&out.stdout);
-    assert!(preview.contains("+ Banking/Sparkasse-Koeln\tlogin\thttps://www.sparkasse.de/\tleo\tpassword"));
+    assert!(preview
+        .contains("+ Banking/Sparkasse-Koeln\tlogin\thttps://www.sparkasse.de/\tleo\tpassword"));
     assert!(!preview.contains("s3cret-pw"));
-    assert_eq!(code(&sb.run(&["import", "--from", "bitwarden", file], None)), 2, "needs --yes");
+    assert_eq!(
+        code(&sb.run(&["import", "--from", "bitwarden", file], None)),
+        2,
+        "needs --yes"
+    );
 
     let out = sb.run(&["import", "--from", "bitwarden", file, "--yes"], None);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let toml = std::fs::read_to_string(sb.vault()).unwrap();
     assert!(!toml.contains("s3cret-pw") && !toml.contains("wlan-pw"));
 
@@ -651,6 +664,9 @@ fn imports_a_bitwarden_export_once() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("0 new, 2 already there"));
 
     sb.unlock(900);
-    assert_eq!(sb.run(&["get", "Banking/Sparkasse-Koeln"], None).stdout, b"s3cret-pw");
+    assert_eq!(
+        sb.run(&["get", "Banking/Sparkasse-Koeln"], None).stdout,
+        b"s3cret-pw"
+    );
     assert_eq!(sb.run(&["get", "WLAN"], None).stdout, b"pw: wlan-pw");
 }

@@ -135,6 +135,9 @@ pub struct Daemon {
     port: u16,
     last_activity: Mutex<Instant>,
     shutdown: tokio::sync::Notify,
+    /// File listing the vaults the daemon has worked with, offered on the
+    /// `/vault` page (`None` in tests).
+    known: Option<PathBuf>,
 }
 
 /// Error surfaced to the CLI or the web UI.
@@ -270,6 +273,7 @@ impl Daemon {
     }
 
     fn start_flow(&self, vault_path: PathBuf, kind: FlowKind, page: &str) -> Reply {
+        self.remember(&vault_path);
         let token = token()?;
         let id = token_short()?;
         let flow = Flow {
@@ -813,6 +817,140 @@ impl Daemon {
                 })
             }
         })
+    }
+
+    /// Adds a vault file to the list behind [`Daemon::known_vaults`].
+    fn remember(&self, path: &Path) {
+        let Some(file) = &self.known else { return };
+        let path = path.display().to_string();
+        let mut list = read_known(file);
+        if list.contains(&path) {
+            return;
+        }
+        list.push(path);
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Err(e) = std::fs::write(file, list.join("\n") + "\n") {
+            log!("could not note the vault in {}: {e}", file.display());
+        }
+    }
+
+    /// Vaults with passkeys the daemon has started a flow for: what the
+    /// `/vault` page offers (names and paths only).
+    pub fn known_vaults(&self) -> Vec<proto::KnownVault> {
+        let Some(file) = &self.known else {
+            return vec![];
+        };
+        read_known(file)
+            .iter()
+            .filter_map(|p| Vault::load(Path::new(p)).ok())
+            .filter(|v| !v.file.passkeys.is_empty())
+            .map(|v| proto::KnownVault {
+                name: v.name(),
+                path: v.path.display().to_string(),
+                secret_count: v.file.secrets.len(),
+            })
+            .collect()
+    }
+
+    /// Starts an editor session for a known vault and returns its token; the
+    /// page still needs the passkey before anything is shown.
+    pub fn open_vault(&self, path: &str) -> Result<String, Fail> {
+        self.touch();
+        if !self.known_vaults().iter().any(|k| k.path == path) {
+            return Err(Fail::new(
+                ErrorCode::NotFound,
+                "unknown vault; open it once with `agentpass edit`",
+            ));
+        }
+        let v = load_vault(Path::new(path))?;
+        let kind = FlowKind::Edit {
+            vault_id: v.id().to_owned(),
+            key: None,
+            changes: 0,
+        };
+        let (resp, _) = self.start_flow(v.path, kind, "edit")?;
+        match resp {
+            Response::FlowStarted { url, .. } => url
+                .split_once('#')
+                .map(|(_, t)| t.to_owned())
+                .ok_or_else(|| Fail::internal("flow URL without token")),
+            _ => Err(Fail::internal("no flow started")),
+        }
+    }
+
+    /// Decrypts one field for an open editor session. Every call needs its
+    /// own passkey assertion: its PRF output must unlock the same vault key.
+    /// (Like the other pages, the assertion signature itself is not checked;
+    /// the PRF output is the proof.)
+    pub fn reveal(
+        &self,
+        token: &str,
+        req: proto::RevealRequest,
+    ) -> Result<proto::RevealResult, Fail> {
+        self.reap();
+        self.touch();
+        let prf = decode_prf(&req.prf_output)?;
+        let mut st = self.lock_state();
+        let flow = st.flows.get(token).ok_or_else(|| {
+            Fail::new(
+                ErrorCode::NotFound,
+                "the session has ended; open the vault again",
+            )
+        })?;
+        let FlowKind::Edit {
+            vault_id,
+            key: Some(session),
+            ..
+        } = &flow.kind
+        else {
+            return Err(Fail::invalid("confirm with your passkey first"));
+        };
+        let v = load_vault(&flow.vault_path)?;
+        if v.id() != vault_id {
+            return Err(Fail::internal("the vault file changed identity"));
+        }
+        if v.passkey(&req.credential_id).is_none() {
+            return Err(Fail::invalid("this passkey is not enrolled in the vault"));
+        }
+        let fresh = v
+            .unlock_with_passkey(&req.credential_id, &prf)
+            .map_err(|_| Fail::invalid("the passkey did not confirm this (wrong passkey)"))?;
+        if fresh.public_key() != session.public_key() {
+            return Err(Fail::internal("the passkey unlocks a different vault key"));
+        }
+        let opened = v
+            .open_field(&fresh, &req.key, &req.field)
+            .map_err(|e| Fail::invalid(format!("{e:#}")))?;
+        let (value, valid_secs) = if req.code {
+            let now = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_err(Fail::internal)?
+                .as_secs();
+            let (code, valid) = crate::totp::code_valid(opened.value.as_slice(), now)?;
+            (code, Some(valid))
+        } else {
+            (
+                String::from_utf8_lossy(opened.value.as_slice()).into_owned(),
+                None,
+            )
+        };
+        log!(
+            "{} {}.{} of {} for the vault page",
+            if req.code {
+                "made a code from"
+            } else {
+                "showed"
+            },
+            req.key,
+            req.field,
+            v.name()
+        );
+        if let Some(f) = st.flows.get_mut(token) {
+            f.created = Instant::now();
+        }
+        Ok(proto::RevealResult { value, valid_secs })
     }
 
     /// Applies editor changes atomically. Needs an editor session whose
@@ -1520,6 +1658,16 @@ fn load_vault(path: &Path) -> Result<Vault, Fail> {
     Vault::load(path).map_err(|e| Fail::new(ErrorCode::NotFound, format!("{e:#}")))
 }
 
+fn read_known(file: &Path) -> Vec<String> {
+    std::fs::read_to_string(file)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 fn summary(v: &Vault) -> proto::VaultSummary {
     proto::VaultSummary {
         name: v.name(),
@@ -1533,6 +1681,12 @@ fn summary(v: &Vault) -> proto::VaultSummary {
             .map(|(key, s)| proto::SecretSummary {
                 key: key.clone(),
                 description: s.description.clone(),
+                kind: Some(s.kind.as_str().to_owned()),
+                url: s.url.clone(),
+                username: s.username.clone(),
+                labels: s.labels.clone(),
+                fields: s.fields.keys().cloned().collect(),
+                agents: Some(s.agent_access().as_str().to_owned()),
             })
             .collect(),
     }
@@ -1813,6 +1967,7 @@ async fn serve() -> Result<()> {
         port,
         last_activity: Mutex::new(Instant::now()),
         shutdown: tokio::sync::Notify::new(),
+        known: dirs::config_dir().map(|d| d.join("agentpass").join("known-vaults")),
     });
     log!(
         "started (version {}), socket {}, web UI {}",
