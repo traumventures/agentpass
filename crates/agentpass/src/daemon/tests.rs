@@ -859,3 +859,168 @@ fn the_vault_page_shows_each_field_only_with_a_passkey() {
     assert!(code.valid_secs.is_some_and(|s| (1..=30).contains(&s)));
     assert!(reveal(&prf, "web/GitHub", "nope", false).is_err());
 }
+
+#[test]
+fn the_emergency_export_opens_with_a_paper_key_and_keepass() {
+    use std::io::Read;
+    let dir = tempfile::tempdir().unwrap();
+    let d = daemon();
+    let prf = [42u8; 32];
+    let path = setup_vault(&d, dir.path(), &prf);
+    let mut v = Vault::load(&path).unwrap();
+    v.set_secret("TOKEN", b"s3cr3t", None).unwrap();
+    v.save().unwrap();
+    let out = dir.path().join("demo.kdbx.age");
+    let export = |d: &Daemon, out: &Path| {
+        d.handle(Request::BackupExport {
+            vault_path: path.clone(),
+            out: out.to_owned(),
+        })
+    };
+    assert_eq!(
+        export(&d, &out).unwrap_err().code,
+        ErrorCode::Invalid,
+        "no paper key"
+    );
+    let paper = add_paper_key(&d, &path, &prf, "Safe");
+    assert_eq!(export(&d, &out).unwrap_err().code, ErrorCode::Locked);
+    unlock(&d, &path, &prf, 900).unwrap();
+    assert_eq!(
+        export(&d, &dir.path().join("demo.kdbx")).unwrap_err().code,
+        ErrorCode::Invalid
+    );
+    let (resp, _) = export(&d, &out).unwrap();
+    assert!(matches!(resp, Response::BackupExported { items: 1 }));
+
+    let armored = std::fs::read(&out).unwrap();
+    let decrypt = |id: &dyn age::Identity| {
+        let reader = age::armor::ArmoredReader::new(&armored[..]);
+        let mut r = age::Decryptor::new(reader)
+            .unwrap()
+            .decrypt(std::iter::once(id))?;
+        let mut kdbx = Vec::new();
+        r.read_to_end(&mut kdbx).unwrap();
+        Ok::<_, age::DecryptError>(kdbx)
+    };
+    assert!(decrypt(&age::x25519::Identity::generate()).is_err());
+    let kdbx = decrypt(&paper).unwrap();
+    let db = keepass::Database::open(
+        &mut &kdbx[..],
+        keepass::DatabaseKey::new().with_password(crate::backup::EMERGENCY_KDBX_PASSWORD),
+    )
+    .unwrap();
+    let entry = db.iter_all_entries().next().unwrap();
+    assert_eq!(entry.get_title(), Some("TOKEN"));
+    assert_eq!(entry.get_password(), Some("s3cr3t"));
+
+    // A paper key added by editing the file gets nothing.
+    let mut v = Vault::load(&path).unwrap();
+    v.file.recovery.push(vault::RecoveryEntry {
+        label: "planted".into(),
+        recipient: age::x25519::Identity::generate().to_public().to_string(),
+        created: None,
+    });
+    v.save().unwrap();
+    assert_eq!(export(&d, &out).unwrap_err().code, ErrorCode::Invalid);
+}
+
+#[test]
+fn backup_copies_exports_commits_and_pushes() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = daemon();
+    let prf = [42u8; 32];
+    let path = setup_vault(&d, dir.path(), &prf);
+    let mut v = Vault::load(&path).unwrap();
+    v.set_secret("TOKEN", b"s3cr3t", None).unwrap();
+    v.save().unwrap();
+    add_paper_key(&d, &path, &prf, "Safe");
+
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let remote = dir.path().join("remote.git");
+    git(&["init", "--quiet", "--bare", remote.to_str().unwrap()]);
+    let backup = dir.path().join("backup");
+    let opts = crate::backup::BackupOptions {
+        dir: backup.clone(),
+        include: vec![],
+        export_every: Duration::from_secs(7 * 24 * 3600),
+    };
+    let export = |vault: &Path, out: &Path| {
+        d.handle(Request::BackupExport {
+            vault_path: vault.to_owned(),
+            out: out.to_owned(),
+        })
+        .map(|_| ())
+        .map_err(|f| {
+            crate::ipc::DaemonError {
+                code: f.code,
+                message: f.message,
+            }
+            .into()
+        })
+    };
+    let run = || crate::backup::run_backup_with(&opts, vec![path.clone()], &export);
+
+    // Locked and never exported: copied, but not ok.
+    let s = run();
+    assert!(!s.ok);
+    assert!(
+        s.vaults[0].error.as_deref().unwrap().contains("missing"),
+        "{s:?}"
+    );
+    assert!(backup.join(&s.vaults[0].file).exists());
+
+    git(&[
+        "-C",
+        backup.to_str().unwrap(),
+        "remote",
+        "add",
+        "origin",
+        remote.to_str().unwrap(),
+    ]);
+    unlock(&d, &path, &prf, 900).unwrap();
+    let s = run();
+    assert!(s.ok, "{s:?}");
+    assert_eq!(s.remotes.len(), 1);
+    assert_eq!(s.last_ok_at.as_deref(), Some(s.checked_at.as_str()));
+    let files = git(&[
+        "-C",
+        remote.to_str().unwrap(),
+        "ls-tree",
+        "-r",
+        "--name-only",
+        "main",
+    ]);
+    let export_file = s.vaults[0].export.clone().unwrap();
+    assert!(files.lines().any(|f| f == export_file), "{files}");
+    assert!(files.lines().any(|f| f == s.vaults[0].file), "{files}");
+    assert!(!files.contains("status.json"));
+    let status: crate::backup::BackupStatus =
+        serde_json::from_slice(&std::fs::read(backup.join("status.json")).unwrap()).unwrap();
+    assert_eq!(status, s);
+
+    // Nothing changed: no new commit, the export is not due.
+    let count = || {
+        git(&[
+            "-C",
+            remote.to_str().unwrap(),
+            "rev-list",
+            "--count",
+            "main",
+        ])
+    };
+    let before = count();
+    let s = run();
+    assert!(s.ok, "{s:?}");
+    assert_eq!(count(), before);
+}

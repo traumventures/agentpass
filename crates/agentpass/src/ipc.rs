@@ -94,6 +94,13 @@ pub enum Request {
     Verify {
         vault_path: PathBuf,
     },
+    /// Write the emergency export of an unlocked vault to `out` (absolute,
+    /// ending in `.kdbx.age`): every item as KeePass, encrypted to the
+    /// vault's paper keys only. Needs signed metadata and a paper key.
+    BackupExport {
+        vault_path: PathBuf,
+        out: PathBuf,
+    },
     Lock {
         vault_path: Option<PathBuf>,
     },
@@ -174,6 +181,10 @@ pub enum Response {
         /// Items whose metadata is not signed (closed to agents until
         /// accepted).
         unverified: Vec<String>,
+    },
+    /// Answer to [`Request::BackupExport`].
+    BackupExported {
+        items: usize,
     },
     Ok,
     Error {

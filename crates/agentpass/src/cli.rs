@@ -312,6 +312,26 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
+    /// Back up the vaults: copies the (encrypted) vault files into a git
+    /// repository, writes an emergency export per vault (every item as
+    /// KeePass, encrypted to the paper keys) once a week while the vault
+    /// is unlocked, commits and pushes to every remote of the repository.
+    /// Writes status.json there; exits non-zero when something failed.
+    Backup {
+        /// The backup repository (default ~/.local/share/agentpass/backup).
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+        /// Another vault file to back up, on top of the known ones.
+        #[arg(long, value_name = "FILE")]
+        include: Vec<PathBuf>,
+        /// Days between emergency exports.
+        #[arg(long, value_name = "DAYS", default_value_t = 7)]
+        export_days: u64,
+        /// Run the backup once a day (systemd user timer, launchd on macOS)
+        /// instead of now.
+        #[arg(long)]
+        install: bool,
+    },
 
     /// Import the CSV export of another password manager. Shows what it
     /// adds and asks before writing; rows already in the vault (same URL
@@ -954,6 +974,12 @@ fn run(cli: Cli) -> Result<i32> {
             let v = locate(vault_arg)?;
             export_keepass(&v, &keepass, force)
         }
+        Command::Backup {
+            dir,
+            include,
+            export_days,
+            install,
+        } => backup(dir, include, export_days, install),
         Command::Import {
             from,
             csv,
@@ -1813,10 +1839,6 @@ fn unlock_with_paper_key(v: &Vault) -> Result<i32> {
     Ok(EXIT_OK)
 }
 
-/// KeePass names of the standard fields; other fields keep their own name
-/// unless it collides with one of these.
-const KEEPASS_RESERVED: [&str; 6] = ["Title", "UserName", "Password", "URL", "Notes", "otp"];
-
 fn import_csv(
     v: &Vault,
     from: crate::import::Source,
@@ -1932,11 +1954,113 @@ fn import_csv(
     Ok(EXIT_OK)
 }
 
+fn backup(
+    dir: Option<PathBuf>,
+    include: Vec<PathBuf>,
+    export_days: u64,
+    install: bool,
+) -> Result<i32> {
+    let dir = match dir {
+        Some(d) => std::path::absolute(d)?,
+        None => crate::backup::default_backup_dir().context("no home directory")?,
+    };
+    if !(1..=365).contains(&export_days) {
+        return Err(exit(EXIT_USAGE, "--export-days must be between 1 and 365"));
+    }
+    if install {
+        let exe = std::env::current_exe().context("locating the agentpass binary")?;
+        for (path, content) in crate::backup::schedule_files(&exe, &dir)? {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&path, content)
+                .with_context(|| format!("writing {}", path.display()))?;
+            eprintln!("wrote {}", path.display());
+        }
+        let commands: &[&[&str]] = if cfg!(target_os = "macos") {
+            &[
+                &["launchctl", "unload", "-w", "PLIST"],
+                &["launchctl", "load", "-w", "PLIST"],
+            ]
+        } else {
+            &[
+                &["systemctl", "--user", "daemon-reload"],
+                &[
+                    "systemctl",
+                    "--user",
+                    "enable",
+                    "--now",
+                    "agentpass-backup.timer",
+                ],
+            ]
+        };
+        let plist = dirs::home_dir()
+            .unwrap_or_default()
+            .join("Library/LaunchAgents")
+            .join(format!("{}.plist", crate::backup::LAUNCHD_LABEL));
+        for (i, cmd) in commands.iter().enumerate() {
+            let args: Vec<OsString> = cmd[1..]
+                .iter()
+                .map(|a| {
+                    if *a == "PLIST" {
+                        plist.clone().into_os_string()
+                    } else {
+                        (*a).into()
+                    }
+                })
+                .collect();
+            let ok = std::process::Command::new(cmd[0])
+                .args(&args)
+                .status()
+                .is_ok_and(|s| s.success());
+            // Unloading a launchd agent that was never loaded fails; fine.
+            if !ok && !(cfg!(target_os = "macos") && i == 0) {
+                bail!("{} failed", cmd.join(" "));
+            }
+        }
+        eprintln!(
+            "The backup of {} runs once a day. Add remotes with `git -C {} remote add …`.",
+            dir.display(),
+            dir.display()
+        );
+        return Ok(EXIT_OK);
+    }
+    let status = crate::backup::run_backup(&crate::backup::BackupOptions {
+        dir: dir.clone(),
+        include,
+        export_every: Duration::from_secs(export_days * 24 * 3600),
+    });
+    for v in &status.vaults {
+        let export = v.exported_at.as_deref().unwrap_or("never");
+        eprintln!("{} ({}): copied, emergency export {export}", v.name, v.file);
+        if let Some(n) = &v.export_note {
+            eprintln!("  {n}");
+        }
+        if let Some(e) = &v.error {
+            eprintln!("  error: {e}");
+        }
+    }
+    for r in &status.remotes {
+        match &r.error {
+            None => eprintln!("pushed to {}", r.name),
+            Some(e) => eprintln!("push to {} failed: {e}", r.name),
+        }
+    }
+    if status.remotes.is_empty() && status.error.is_none() {
+        eprintln!(
+            "no remote; add one with `git -C {} remote add …`",
+            dir.display()
+        );
+    }
+    if let Some(e) = &status.error {
+        eprintln!("error: {e}");
+    }
+    Ok(if status.ok { EXIT_OK } else { EXIT_ERROR })
+}
+
 /// Writes every item into a new KDBX 4 file protected by a password the
 /// person types twice.
 fn export_keepass(v: &Vault, file: &Path, force: bool) -> Result<i32> {
-    use base64::Engine;
-    use keepass::db::fields;
     use std::os::unix::fs::OpenOptionsExt;
     if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
         return Err(exit(
@@ -1967,59 +2091,9 @@ fn export_keepass(v: &Vault, file: &Path, force: bool) -> Result<i32> {
         ConfirmAction::Export,
         "confirm exporting every value",
     )?;
-    let mut db = keepass::Database::new();
-    {
-        let mut root = db.root_mut();
-        root.name = v.name();
-        for (key, item) in &v.file.secrets {
-            let mut entry = root.add_entry();
-            entry.set_unprotected(fields::TITLE, key.as_str());
-            if let Some(u) = &item.username {
-                entry.set_unprotected(fields::USERNAME, u.as_str());
-            }
-            if let Some(u) = &item.url {
-                entry.set_unprotected(fields::URL, u.as_str());
-            }
-            entry.tags = item.labels.clone();
-            let mut notes = zeroize::Zeroizing::new(item.description.clone().unwrap_or_default());
-            for field in item.fields.keys() {
-                let value = client.get_field(&v.path, key, Some(field), Some(&grant))?;
-                let text = zeroize::Zeroizing::new(match std::str::from_utf8(value.as_slice()) {
-                    Ok(s) => s.to_owned(),
-                    Err(_) => {
-                        notes.push_str(&format!("\n[{field} is base64-encoded binary]"));
-                        base64::engine::general_purpose::STANDARD.encode(value.as_slice())
-                    }
-                });
-                if field == item.main_field() && field != "note" && field != "totp" {
-                    entry.set_protected(fields::PASSWORD, text.as_str());
-                } else if field == "note" {
-                    if !notes.is_empty() {
-                        notes.push_str("\n\n");
-                    }
-                    notes.push_str(&text);
-                } else if field == "totp" {
-                    let uri = if text.starts_with("otpauth://") {
-                        text.to_string()
-                    } else {
-                        format!(
-                            "otpauth://totp/{}?secret={}",
-                            pct_encode(key),
-                            text.replace(' ', "")
-                        )
-                    };
-                    entry.set_protected(fields::OTP, uri);
-                } else if KEEPASS_RESERVED.contains(&field.as_str()) {
-                    entry.set_protected(format!("agentpass.{field}"), text.as_str());
-                } else {
-                    entry.set_protected(field.as_str(), text.as_str());
-                }
-            }
-            if !notes.is_empty() {
-                entry.set_protected(fields::NOTES, notes.as_str());
-            }
-        }
-    }
+    let db = crate::backup::keepass_db(v.name(), &v.file.secrets, |key, field| {
+        client.get_field(&v.path, key, Some(field), Some(&grant))
+    })?;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).mode(0o600);
     if force {
@@ -2044,25 +2118,4 @@ fn export_keepass(v: &Vault, file: &Path, force: bool) -> Result<i32> {
         file.display()
     );
     Ok(EXIT_OK)
-}
-
-fn pct_encode(s: &str) -> String {
-    s.bytes()
-        .map(|b| {
-            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-                (b as char).to_string()
-            } else {
-                format!("%{b:02X}")
-            }
-        })
-        .collect()
-}
-
-#[cfg(test)]
-mod url_tests {
-    use super::*;
-    #[test]
-    fn pct_encodes_names() {
-        assert_eq!(pct_encode("prod/GitHub login"), "prod%2FGitHub%20login");
-    }
 }

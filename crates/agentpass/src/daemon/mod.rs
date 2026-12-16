@@ -572,6 +572,33 @@ impl Daemon {
                     None,
                 ))
             }
+            Request::BackupExport { vault_path, out } => {
+                let v = load_vault(&vault_path)?;
+                crate::backup::check_export_path(&out)
+                    .map_err(|e| Fail::invalid(format!("{e:#}")))?;
+                if v.file.recovery.is_empty() {
+                    return Err(Fail::invalid(format!(
+                        "vault {} has no paper key; add one with `agentpass recovery add` first",
+                        v.name()
+                    )));
+                }
+                self.reap();
+                let st = self.lock_state();
+                let u = st.unlocked.get(v.id()).ok_or_else(|| locked_fail(&v))?;
+                // Only to paper keys signed into the vault key file: one
+                // added by editing the file would get every value.
+                require_verified(&v, &u.key)?;
+                // Holds the state lock for the KDF of the KeePass file
+                // (about a second); the key never leaves it.
+                let items = crate::backup::write_emergency_export(&v, &u.key, &out)
+                    .map_err(|e| Fail::internal(format!("{e:#}")))?;
+                drop(st);
+                log!(
+                    "wrote the emergency export of vault {} ({items} items)",
+                    v.name()
+                );
+                Ok((Response::BackupExported { items }, None))
+            }
             Request::Settle { vault_path } => {
                 let path = load_vault(&vault_path)?.path;
                 self.reap();

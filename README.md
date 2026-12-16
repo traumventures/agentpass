@@ -82,6 +82,7 @@ Set up agentpass (https://github.com/traumventures/agentpass) for me and show me
 | `recovery add\|list\|remove` · `unlock --paper-key` | Paper keys against lock-out (adding and removing need a passkey in the browser) · unlock with one (24 h) |
 | `import --from bitwarden\|1password\|chrome\|keepass FILE.csv [--dry-run] [--agents use\|none] [--yes]` | Import another password manager's CSV export: shows a preview (names, URLs, user names, never values), asks, then stores logins, notes and cards without unlocking. Rows already in the vault (same URL and user name; a note or card of the same name) are left out, taken names get `-2`. Cards stay closed to agents |
 | `export --keepass FILE.kdbx` | Emergency export of everything into a KeePass file with its own password (terminal only, confirmed with a passkey) |
+| `backup [--dir DIR] [--include FILE]… [--export-days 7] [--install]` | Copies the encrypted vault files into a git repository (default `~/.local/share/agentpass/backup`), writes an emergency export per vault every 7 days while it is unlocked (KeePass, age-encrypted to the paper keys), commits and pushes to every remote, writes `status.json`. `--install` runs it daily (systemd user timer, launchd on macOS). See [docs/emergency.md](docs/emergency.md) |
 | `skill` · `init-skill` | Print · install the agent skill (Claude Code, Codex, Cursor, Copilot, Gemini CLI, OpenCode) |
 
 Exit codes: `0` ok · `1` error/declined · `2` usage or several vaults · `3` locked · `4` not found · `5` timeout.
@@ -152,6 +153,7 @@ Version 1 files still load; the first unlock rewrites them as version 2 (values 
   - Limits: for an item open to agents, an agent can change its URL or user name (it can read the value anyway). Putting back an entire older copy of the file (e.g. from git) restores that copy's state, including its access.
   - Items of a vault from before signed metadata are signed on the first unlock as they are; its keys, scope and owners once with `agentpass verify --accept` (adding or removing a key asks for that first).
   - `unlock --paper-key` needs no passkey: it is the way back when the passkeys are lost, and the paper key opens the file offline anyway.
+  - `backup` writes every value, closed ones too, without a passkey, but only age-encrypted to the paper keys signed into the vault key file (it refuses while the keys were changed by hand): a paper key opens the vault anyway. The KeePass file inside has the fixed password `agentpass`; the age layer protects it. Old exports stay in the repository's history, like old vault files: removing a paper key does not lock it out of them.
 - **Tested:** memory scans of the running daemon (key only in a locked no-dump page, gone after `lock`), ptrace/core-dump denial, browser E2E with a virtual PRF authenticator.
 
 **Not covered:** while unlocked, any process of your user can ask for the secrets open to agents (that's how the agent uses them); root/kernel; what a program does with a value after you pipe it in.
@@ -160,6 +162,7 @@ Version 1 files still load; the first unlock rewrites them as version 2 (values 
 
 - **Which passkeys?** Any with WebAuthn PRF: YubiKey 5 and other FIDO2 keys, iCloud Keychain, Google Password Manager, 1Password, Bitwarden, in current Chrome, Safari, Firefox or Edge.
 - **Remote machine?** `ssh -L 47117:localhost:47117 host`, then open the link locally (any forwarded port works).
+- **Everything lost (laptop, server, agentpass)?** A paper key and the backup repository are enough: [docs/emergency.md](docs/emergency.md).
 - **Lost passkey?** Unlock with a paper key (`agentpass unlock --paper-key`) or a backup passkey; without either, values can't be recovered. Add both: `agentpass passkey add`, `agentpass recovery add`.
 - **Env vars:** `AGENTPASS_FILE`, `AGENTPASS_PORT` (default 47117), `AGENTPASS_RUNTIME_DIR`, `AGENTPASS_IDLE_EXIT_SECS`.
 
