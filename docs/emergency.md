@@ -5,7 +5,8 @@ and keep it with the paper key.
 
 ## What you need
 
-- **A paper key** (`AGE-SECRET-KEY-1…`, written down when you ran `agentpass recovery add`).
+- **A paper key** (`AGE-SECRET-KEY-1…`, written down when you ran `agentpass recovery add`; with `--all`, the same
+  key opens every vault and every export).
 - **A copy of the backup repository** (`agentpass backup`): a clone from GitHub, the R2 mirror, or the local
   copy on a laptop or server (`~/.local/share/agentpass/backup`).
 - **[age](https://age-encryption.org)** (`brew install age`, `apt install age`, or the release binaries) and

@@ -436,9 +436,21 @@ enum PasskeyCommand {
 enum RecoveryCommand {
     /// Create a paper key, confirmed with a passkey. It is shown once on the
     /// terminal to write down; the vault stores only its public half.
+    /// With `--all`, one paper key for every vault this user has opened
+    /// (each vault still confirms with a passkey); with `--existing`, adds a
+    /// paper key you already hold instead of a new one.
     Add {
         #[arg(long)]
         label: Option<String>,
+        /// Add the key to every known vault (`~/.config/agentpass/known-vaults`
+        /// and this directory's) that does not have it yet. Empty vaults are
+        /// left out.
+        #[arg(long)]
+        all: bool,
+        /// Type in a paper key you already wrote down (it is not shown)
+        /// instead of creating a new one.
+        #[arg(long)]
+        existing: bool,
     },
     /// List paper keys.
     #[command(alias = "ls")]
@@ -794,9 +806,27 @@ fn run(cli: Cli) -> Result<i32> {
                     );
             Ok(EXIT_OK)
         }
-        Command::Recovery(RecoveryCommand::Add { label }) => {
-            let v = locate(vault_arg)?;
-            add_paper_key(&v, label)
+        Command::Recovery(RecoveryCommand::Add {
+            label,
+            all,
+            existing,
+        }) => {
+            let vaults = if all {
+                let here = vault::locate(vault_arg).ok();
+                let paths = here.into_iter().chain(crate::backup::known_vault_paths());
+                let (vaults, skipped) =
+                    paper_key_targets(paths.filter_map(|p| Vault::load(&p).ok()));
+                for (name, why) in skipped {
+                    eprintln!("Skipping vault {name}: {why}.");
+                }
+                if vaults.is_empty() {
+                    bail!("no vault to add a paper key to");
+                }
+                vaults
+            } else {
+                vec![locate(vault_arg)?]
+            };
+            add_paper_key(&vaults, label, existing)
         }
         Command::Recovery(RecoveryCommand::List) => {
             let v = locate(vault_arg)?;
@@ -1837,9 +1867,46 @@ fn wait_flow(client: &Client, flow_id: &str, timeout: Duration) -> Result<Option
     }
 }
 
-/// Creates a paper key, shows it once on the terminal and stores only its
-/// public half once the person confirms they wrote it down.
-fn add_paper_key(v: &Vault, label: Option<String>) -> Result<i32> {
+/// The vaults `recovery add --all` asks for, once each by id, and the ones it
+/// leaves out with the reason: empty vaults have nothing to lose.
+fn paper_key_targets(
+    vaults: impl IntoIterator<Item = Vault>,
+) -> (Vec<Vault>, Vec<(String, &'static str)>) {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut targets = Vec::new();
+    let mut skipped = Vec::new();
+    for v in vaults {
+        if !seen.insert(v.id().to_owned()) {
+            continue;
+        }
+        if v.file.secrets.is_empty() {
+            skipped.push((v.name(), "it holds no items"));
+        } else {
+            targets.push(v);
+        }
+    }
+    (targets, skipped)
+}
+
+/// `base`, or `base N` when the vault already has a paper key of that label
+/// (`recovery remove` picks keys by label).
+fn paper_key_label(v: &Vault, base: &str) -> String {
+    let taken = |l: &str| v.file.recovery.iter().any(|r| r.label == l);
+    if !taken(base) {
+        return base.to_owned();
+    }
+    (2..)
+        .map(|n| format!("{base} {n}"))
+        .find(|l| !taken(l))
+        .expect("unbounded range")
+}
+
+/// Adds one paper key to `vaults`, each confirmed with a passkey in the
+/// browser: a new one, shown once on the terminal and stored only as its
+/// public half once the person confirms they wrote it down, or with
+/// `existing` one the person types in. Only from a terminal, so an agent
+/// cannot slip in a key of its own for a person to confirm.
+fn add_paper_key(vaults: &[Vault], label: Option<String>, existing: bool) -> Result<i32> {
     use age::secrecy::ExposeSecret;
     if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
         return Err(exit(
@@ -1848,46 +1915,97 @@ fn add_paper_key(v: &Vault, label: Option<String>) -> Result<i32> {
         ));
     }
     let client = Client::connect_or_spawn()?;
-    let label = label.unwrap_or_else(|| format!("paper key {}", v.file.recovery.len() + 1));
-    let identity = age::x25519::Identity::generate();
-    let recipient = identity.to_public().to_string();
-    {
-        // Straight to the terminal: stdout and stderr may be captured.
-        let mut tty = std::fs::OpenOptions::new()
-            .write(true)
-            .open("/dev/tty")
-            .context("opening the terminal")?;
-        writeln!(
-            tty,
-            "\nPaper key \"{label}\" for vault {}:\n\n    {}\n\n\
-             Write it down or print it and keep it offline. On its own it unlocks the vault:\n    \
-             agentpass unlock --paper-key\n\
-             It is stored nowhere and shown only now; clear the terminal afterwards.\n",
-            v.name(),
-            identity.to_string().expose_secret()
-        )?;
+    let names = vaults
+        .iter()
+        .map(Vault::name)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let base = match (&label, vaults) {
+        (Some(l), _) => l.clone(),
+        (None, [v]) if !existing => format!("paper key {}", v.file.recovery.len() + 1),
+        _ => "shared paper key".to_owned(),
+    };
+    let recipient = if existing {
+        let typed = zeroize::Zeroizing::new(
+            dialoguer::Password::new()
+                .with_prompt(format!("Paper key for {names}"))
+                .interact()?,
+        );
+        let identity = typed
+            .trim()
+            .parse::<age::x25519::Identity>()
+            .map_err(|_| exit(EXIT_USAGE, "not a paper key (AGE-SECRET-KEY-1…)"))?;
+        identity.to_public().to_string()
+    } else {
+        let identity = age::x25519::Identity::generate();
+        let recipient = identity.to_public().to_string();
+        {
+            // Straight to the terminal: stdout and stderr may be captured.
+            let mut tty = std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/tty")
+                .context("opening the terminal")?;
+            writeln!(
+                tty,
+                "\nPaper key \"{base}\" for {} {names}:\n\n    {}\n\n\
+                 Write it down or print it and keep it offline. On its own it unlocks {}:\n    \
+                 agentpass unlock --paper-key\n\
+                 It is stored nowhere and shown only now; clear the terminal afterwards.\n",
+                if vaults.len() == 1 { "vault" } else { "vaults" },
+                identity.to_string().expose_secret(),
+                if vaults.len() == 1 {
+                    "the vault"
+                } else {
+                    "each of them"
+                },
+            )?;
+        }
+        drop(identity);
+        let confirmed = dialoguer::Confirm::new()
+            .with_prompt("Written down?")
+            .default(false)
+            .interact()?;
+        if !confirmed {
+            eprintln!("Nothing stored; that paper key is discarded.");
+            return Ok(EXIT_ERROR);
+        }
+        recipient
+    };
+    let mut failed = 0;
+    for v in vaults {
+        if v.file.recovery.iter().any(|r| r.recipient == recipient) {
+            eprintln!("Vault {} already has this paper key.", v.name());
+            continue;
+        }
+        let label = paper_key_label(v, &base);
+        if vaults.len() > 1 {
+            eprintln!("\nVault {} ({}):", v.name(), v.path.display());
+        }
+        let added = confirm_in_browser(
+            &client,
+            v,
+            ConfirmAction::AddRecovery {
+                label: label.clone(),
+                recipient: recipient.clone(),
+            },
+            "confirm adding the paper key",
+        );
+        match added {
+            Ok(_) => eprintln!("Added paper key \"{label}\" to vault {}.", v.name()),
+            Err(e) if vaults.len() > 1 => {
+                failed += 1;
+                eprintln!("Not added to vault {}: {e:#}", v.name());
+            }
+            Err(e) => return Err(e),
+        }
     }
-    drop(identity);
-    let confirmed = dialoguer::Confirm::new()
-        .with_prompt("Written down?")
-        .default(false)
-        .interact()?;
-    if !confirmed {
-        eprintln!("Nothing stored; that paper key is discarded.");
+    if failed > 0 {
+        eprintln!(
+            "\n{failed} vault(s) without the paper key; fix the cause and run `agentpass recovery add --all --existing` to add the same key."
+        );
         return Ok(EXIT_ERROR);
     }
-    confirm_in_browser(
-        &client,
-        v,
-        ConfirmAction::AddRecovery {
-            label: label.clone(),
-            recipient,
-        },
-        "confirm adding the paper key",
-    )?;
-    eprintln!(
-        "Added paper key \"{label}\". Try it once: `agentpass lock && agentpass unlock --paper-key`."
-    );
+    eprintln!("Try it once: `agentpass lock && agentpass unlock --paper-key`.");
     Ok(EXIT_OK)
 }
 
@@ -2322,4 +2440,49 @@ fn export_keepass(v: &Vault, file: &Path, force: bool) -> Result<i32> {
         file.display()
     );
     Ok(EXIT_OK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vault::{Item, ItemType, RecoveryEntry, VaultFile};
+
+    fn vault(id: &str, items: usize) -> Vault {
+        let key = crate::crypto::PrivateKey::generate().unwrap();
+        let mut file = VaultFile::new(id.into(), format!("v-{id}"), &key);
+        for n in 0..items {
+            file.secrets
+                .insert(format!("K{n}"), Item::new(ItemType::Secret));
+        }
+        Vault {
+            path: PathBuf::from(format!("/vaults/{id}.agentpass.toml")),
+            file,
+        }
+    }
+
+    #[test]
+    fn all_asks_each_vault_once_and_leaves_out_empty_ones() {
+        let (targets, skipped) =
+            paper_key_targets([vault("a", 1), vault("b", 0), vault("a", 1), vault("c", 2)]);
+        let ids: Vec<_> = targets.iter().map(|v| v.id().to_owned()).collect();
+        assert_eq!(ids, ["a", "c"]);
+        assert_eq!(skipped, [("v-b".to_owned(), "it holds no items")]);
+    }
+
+    #[test]
+    fn a_shared_paper_key_gets_a_label_free_in_each_vault() {
+        let mut v = vault("a", 1);
+        assert_eq!(paper_key_label(&v, "shared paper key"), "shared paper key");
+        for label in ["shared paper key", "shared paper key 2"] {
+            v.file.recovery.push(RecoveryEntry {
+                label: label.into(),
+                recipient: "age1x".into(),
+                created: None,
+            });
+        }
+        assert_eq!(
+            paper_key_label(&v, "shared paper key"),
+            "shared paper key 3"
+        );
+    }
 }
