@@ -236,6 +236,10 @@ pub struct VaultBackup {
     /// Why the export is missing or old; a locked vault only delays it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub export_note: Option<String>,
+    /// Items in the vault. A vault without items has no emergency export
+    /// and needs none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -430,6 +434,24 @@ fn backup_vault(opts: &BackupOptions, v: &Vault, export_to: &Exporter) -> VaultB
         .and_then(|bytes| write_if_changed(&opts.dir.join(&file), &bytes));
     if let Err(e) = copied {
         out.error = Some(format!("{e:#}"));
+        return out;
+    }
+    out.items = Some(v.file.secrets.len());
+    if v.file.secrets.is_empty() {
+        out.export_note = Some("nothing to export: the vault has no items".into());
+        return out;
+    }
+    // Checked here because without a daemon the export below fails as
+    // "locked", which hides that unlocking alone would not help.
+    if v.file.recovery.is_empty() {
+        out.error = Some(format!(
+            "vault {} has no paper key, so no emergency export can be written; \
+             add one with `agentpass recovery add` in {}",
+            v.name(),
+            v.path
+                .parent()
+                .map_or_else(|| ".".into(), |p| p.display().to_string())
+        ));
         return out;
     }
     let export_path = opts.dir.join(&export);
