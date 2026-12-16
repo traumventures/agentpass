@@ -131,12 +131,34 @@ fn icon(name: &str) -> Html {
     }
 }
 
+/// `scheme://host[:port]` of a URL, for the URL of a new login.
+fn origin_of(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = authority.rsplit('@').next()?;
+    (!authority.is_empty())
+        .then(|| format!("{}://{}", scheme.to_lowercase(), authority.to_lowercase()))
+}
+
+fn decode(v: &str) -> Option<String> {
+    js_sys::decode_uri_component(&v.replace('+', " "))
+        .ok()
+        .and_then(|s| s.as_string())
+}
+
 /// `?popup&site=<url>`: the compact view a browser shows over a page (Werk
 /// Desktop's password button), with the logins for that page first.
+/// `&save&user=<name>` opens it on a new login for that site instead (Werk
+/// Desktop's offer after a sign-in): the person types the password here, so it
+/// reaches the vault without passing through the browser that offered it.
 #[derive(Clone, Default, PartialEq)]
 pub struct Popup {
     pub on: bool,
     pub site: Option<String>,
+    /// Origin of `site`, the URL a saved login gets.
+    pub origin: Option<String>,
+    pub save: bool,
+    pub user: Option<String>,
 }
 
 impl Popup {
@@ -149,16 +171,39 @@ impl Popup {
             let (k, v) = part.split_once('=').unwrap_or((part, ""));
             match k {
                 "popup" => p.on = true,
+                "save" => p.save = true,
                 "site" => {
-                    p.site = js_sys::decode_uri_component(&v.replace('+', " "))
-                        .ok()
-                        .and_then(|s| s.as_string())
-                        .and_then(|s| host_of(&s))
+                    let url = decode(v);
+                    p.site = url.as_deref().and_then(host_of);
+                    p.origin = url.as_deref().and_then(origin_of);
+                }
+                "user" => {
+                    p.user = decode(v)
+                        .map(|u| u.trim().to_owned())
+                        .filter(|u| !u.is_empty())
                 }
                 _ => {}
             }
         }
+        p.save &= p.on && p.site.is_some();
         p
+    }
+
+    /// The new login `?save` starts from: the site's origin, the user name the
+    /// page had, and a name no item has yet.
+    fn draft(&self, taken: &[SecretSummary]) -> Option<SecretSummary> {
+        let host = self.site.clone().filter(|_| self.save)?;
+        let free = |k: &String| !taken.iter().any(|s| s.key == *k);
+        let key = std::iter::once(host.clone())
+            .chain((2..).map(|n| format!("{host}-{n}")))
+            .find(free)?;
+        Some(SecretSummary {
+            key,
+            kind: Some("login".into()),
+            url: self.origin.clone(),
+            username: self.user.clone(),
+            ..SecretSummary::default()
+        })
     }
 
     /// Leaves the popup: Werk Desktop hides its layer when the page goes to
@@ -387,8 +432,16 @@ fn vault_view(props: &ViewProps) -> Html {
                 .find(|s| on_site(Some(site), s))
                 .map(|s| s.key.clone())
         });
-        use_state(move || first.map_or(Sel::None, Sel::Item))
+        let save = props.popup.save;
+        use_state(move || {
+            if save {
+                Sel::New
+            } else {
+                first.map_or(Sel::None, Sel::Item)
+            }
+        })
     };
+    let draft = use_state(|| props.popup.draft(&props.info.vault.secrets));
     let shown = use_state(BTreeMap::<String, (String, Option<u64>)>::new);
     let busy = use_state(|| None::<String>);
     let error = use_state(|| None::<String>);
@@ -572,9 +625,19 @@ fn vault_view(props: &ViewProps) -> Html {
         Sel::None => html! {
             <p class="muted">{ if popup { "Choose an item." } else { "Choose an item or create a new one." } }</p>
         },
-        Sel::New => html! {
-            <ItemForm existing={None::<SecretSummary>} on_save={save.clone()} on_cancel={select.reform(|_| Sel::None)} />
-        },
+        Sel::New => {
+            let taken: Vec<String> = vault.secrets.iter().map(|s| s.key.clone()).collect();
+            // From the save offer, Cancel leaves the popup: there is nothing else the person came for.
+            let on_cancel = if props.popup.save {
+                Callback::from(|_| Popup::close())
+            } else {
+                select.reform(|_| Sel::None)
+            };
+            html! {
+                <ItemForm existing={None::<SecretSummary>} draft={(*draft).clone()} {taken}
+                    on_save={save.clone()} {on_cancel} />
+            }
+        }
         Sel::Edit(k) => match find(k) {
             Some(s) => html! {
                 <ItemForm existing={Some(s)} on_save={save.clone()}
@@ -602,7 +665,7 @@ fn vault_view(props: &ViewProps) -> Html {
                     if !popup { <button class="primary small" onclick={onnew}>{ "New" }</button> }
                 </div>
                 <input class="vault-search" type="search" placeholder="Search" value={(*query).clone()}
-                    {oninput} {onkeydown} autofocus={popup} />
+                    {oninput} {onkeydown} autofocus={popup && !props.popup.save} />
                 <div class="vault-items">{ list }</div>
             </aside>
             <section class="vault-detail">
@@ -737,14 +800,25 @@ fn item_detail(p: &DetailProps) -> Html {
 #[derive(Properties, PartialEq)]
 struct FormProps {
     existing: Option<SecretSummary>,
+    /// A new item's prefilled metadata (popup `?save`); the password stays empty.
+    #[prop_or_default]
+    draft: Option<SecretSummary>,
+    /// Keys a new item may not take: saving one would change that item.
+    #[prop_or_default]
+    taken: Vec<String>,
     on_save: Callback<(Vec<EditOp>, Sel)>,
     on_cancel: Callback<()>,
 }
 
 #[function_component(ItemForm)]
 fn item_form(p: &FormProps) -> Html {
-    let ex = p.existing.clone().unwrap_or_default();
     let is_new = p.existing.is_none();
+    let from_offer = is_new && p.draft.is_some();
+    let ex = p
+        .existing
+        .clone()
+        .or_else(|| p.draft.clone())
+        .unwrap_or_default();
     let kind = use_state(|| {
         if is_new {
             "login".to_owned()
@@ -762,6 +836,16 @@ fn item_form(p: &FormProps) -> Html {
     let gen_len = use_state(|| 24usize);
     let gen_symbols = use_state(|| true);
     let error = use_state(|| None::<String>);
+    // `autofocus` does not apply to an element added after the page loaded.
+    let pw = use_node_ref();
+    {
+        let pw = pw.clone();
+        use_effect_with(from_offer, move |&on| {
+            if let Some(i) = pw.cast::<web_sys::HtmlInputElement>().filter(|_| on) {
+                let _ = i.focus();
+            }
+        });
+    }
 
     let text = |state: &UseStateHandle<String>| {
         let state = state.clone();
@@ -818,7 +902,8 @@ fn item_form(p: &FormProps) -> Html {
                     <textarea rows="4" {placeholder} value={value.clone()} {oninput} />
                 } else {
                     <input type="text" autocomplete="off" spellcheck="false" {placeholder}
-                        class={classes!(is_password.then_some("mono"))} value={value.clone()} {oninput} />
+                        class={classes!(is_password.then_some("mono"))} value={value.clone()} {oninput}
+                        ref={if f == "password" { pw.clone() } else { NodeRef::default() }} />
                 }
                 <span class="vf-actions">
                     if is_password && !gone {
@@ -846,12 +931,16 @@ fn item_form(p: &FormProps) -> Html {
             removed.clone(),
             error.clone(),
         );
-        let (on_save, ex) = (p.on_save.clone(), ex.clone());
+        let (on_save, ex, taken) = (p.on_save.clone(), ex.clone(), p.taken.clone());
         Callback::from(move |e: SubmitEvent| {
             e.prevent_default();
             let key = name.trim().to_owned();
             if key.is_empty() {
                 error.set(Some("The item needs a name.".into()));
+                return;
+            }
+            if is_new && taken.contains(&key) {
+                error.set(Some(format!("An item named {key} exists already.")));
                 return;
             }
             let plain = matches!(kind.as_str(), "login" | "totp");
@@ -923,7 +1012,10 @@ fn item_form(p: &FormProps) -> Html {
 
     html! {
         <form class="vault-form" {onsubmit}>
-            <h2>{ if is_new { "New item" } else { "Edit item" } }</h2>
+            <h2>{ if from_offer { "Save login" } else if is_new { "New item" } else { "Edit item" } }</h2>
+            if from_offer {
+                <p class="hint muted">{ "Enter the password you just signed in with. This page hands it straight to agentpass." }</p>
+            }
             <div class="chips">{ for kinds }</div>
             <label class="field">
                 <span>{ "Name" }</span>

@@ -469,3 +469,52 @@ test("vault popup: items for the current site first, show and copy behind the pa
     await ap.cleanup();
   }
 });
+
+test("vault popup save offer: a new login for the site, password typed in the popup", async ({ page }) => {
+  const ap = await sandbox();
+  try {
+    await virtualAuthenticator(page);
+    await setupVault(page, ap);
+    const origin = `http://localhost:${ap.port}`;
+
+    // An item named like the site exists: the offer picks a free name instead of changing it.
+    await page.goto(`${origin}/vault`);
+    await page.getByRole("button", { name: /e2e/ }).click();
+    await page.getByRole("button", { name: "Open with passkey" }).click();
+    await page.getByRole("button", { name: "New" }).click();
+    await page.getByRole("button", { name: "Note", exact: true }).click();
+    await vaultField(page, "Name").fill("github.com");
+    await vaultField(page, "Note").fill("recovery codes");
+    await page.getByRole("button", { name: "Save" }).click();
+    await expect(page.getByRole("heading", { name: "github.com" })).toBeVisible();
+
+    const site = encodeURIComponent("https://www.github.com/session?return_to=x");
+    await page.goto(`${origin}/vault?popup&save&site=${site}&user=octo%40example.org`);
+    await page.getByRole("button", { name: /e2e/ }).click();
+    await page.getByRole("button", { name: "Open with passkey" }).click();
+
+    await expect(page.getByRole("heading", { name: "Save login" })).toBeVisible();
+    await expect(vaultField(page, "Name")).toHaveValue("github.com-2");
+    await expect(vaultField(page, "URL")).toHaveValue("https://www.github.com");
+    await expect(vaultField(page, "Username")).toHaveValue("octo@example.org");
+    await expect(vaultField(page, "Password")).toBeFocused();
+
+    // A taken name is refused rather than overwriting that item.
+    await vaultField(page, "Name").fill("github.com");
+    await vaultField(page, "Password").fill("typed-in-popup");
+    await page.getByRole("button", { name: "Save" }).click();
+    await expect(page.getByText("An item named github.com exists already.")).toBeVisible();
+
+    await vaultField(page, "Name").fill("web/github");
+    await page.getByRole("button", { name: "Save" }).click();
+    await expect(page.getByRole("heading", { name: "web/github" })).toBeVisible();
+    await expect(page.locator(".vf", { hasText: "octo@example.org" })).toBeVisible();
+    expect(readFileSync(ap.vault, "utf8")).not.toContain("typed-in-popup");
+
+    const password = page.locator(".vf").filter({ hasText: /^Password/ });
+    await password.getByRole("button", { name: "Show" }).click();
+    await expect(password).toContainText("typed-in-popup");
+  } finally {
+    await ap.cleanup();
+  }
+});
