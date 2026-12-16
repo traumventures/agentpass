@@ -65,6 +65,16 @@ pub enum Request {
         /// (the flow id): reads items closed to agents, even while locked.
         #[serde(default)]
         grant: Option<String>,
+        /// Autofill: the address of the page the value goes into. The item
+        /// must be a login whose signed URL names that site
+        /// ([`crate::site::matches`]); otherwise the read is declined.
+        #[serde(default)]
+        url: Option<String>,
+    },
+    /// Autofill: the logins of the unlocked vaults whose signed URL names
+    /// the site of `url`. Metadata only, never a value.
+    Logins {
+        url: String,
     },
     /// Starts a browser flow in which a person confirms `action` with a
     /// passkey. Actions that change the vault run when confirmed; reading
@@ -182,6 +192,10 @@ pub enum Response {
         /// accepted).
         unverified: Vec<String>,
     },
+    /// Answer to [`Request::Logins`].
+    Logins {
+        logins: Vec<LoginMatch>,
+    },
     /// Answer to [`Request::BackupExport`].
     BackupExported {
         items: usize,
@@ -191,6 +205,25 @@ pub enum Response {
         code: ErrorCode,
         message: String,
     },
+}
+
+/// A login that fits a page, for autofill.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginMatch {
+    pub vault: String,
+    pub vault_path: PathBuf,
+    pub key: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub url: String,
+    #[serde(default)]
+    pub username: Option<String>,
+    /// Whether it has a password field.
+    pub password: bool,
+    /// Whether it has a one-time code (`totp` field).
+    pub totp: bool,
+    /// Whether agents may fill it (`agents = "use"`, as sealed).
+    pub agents: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -380,11 +413,25 @@ impl Client {
         field: Option<&str>,
         grant: Option<&str>,
     ) -> Result<SecureBuf> {
+        self.fill_field(vault_path, key, field, grant, None)
+    }
+
+    /// [`Client::get_field`] for autofill: declined unless the item is a
+    /// login signed for the site of `url`.
+    pub fn fill_field(
+        &self,
+        vault_path: &Path,
+        key: &str,
+        field: Option<&str>,
+        grant: Option<&str>,
+        url: Option<&str>,
+    ) -> Result<SecureBuf> {
         let (mut stream, resp) = self.send(&Request::Get {
             vault_path: vault_path.to_owned(),
             key: key.to_owned(),
             field: field.map(str::to_owned),
             grant: grant.map(str::to_owned),
+            url: url.map(str::to_owned),
         })?;
         let Response::Secret { len } = resp else {
             bail!("unexpected daemon response");

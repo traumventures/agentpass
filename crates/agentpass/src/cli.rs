@@ -220,6 +220,18 @@ enum Command {
         /// (or --field), which holds a base32 secret or an otpauth:// URI.
         #[arg(long, conflicts_with = "reveal")]
         totp: bool,
+        /// Autofill: the address of the page the value goes into. Declined
+        /// unless KEY is a login whose signed URL names that site.
+        #[arg(long, value_name = "URL")]
+        url: Option<String>,
+    },
+    /// Autofill: the logins of the unlocked vaults that fit a page (by their
+    /// signed URL). Names, users and URLs only, never a value.
+    Logins {
+        /// Address of the page.
+        url: String,
+        #[arg(long)]
+        json: bool,
     },
     /// Run a command with secrets in its environment.
     #[command(arg_required_else_help = true)]
@@ -1339,6 +1351,7 @@ fn run(cli: Cli) -> Result<i32> {
             reveal,
             field,
             totp,
+            url,
         } => {
             let stdout = std::io::stdout();
             let tty = stdout.is_terminal();
@@ -1357,7 +1370,8 @@ fn run(cli: Cli) -> Result<i32> {
             };
             // Items closed to agents open only after a person confirmed it
             // with a passkey; a terminal alone proves nothing.
-            let value = match client.get_field(&v.path, &key, field, None) {
+            let page = url.as_deref();
+            let value = match client.fill_field(&v.path, &key, field, None, page) {
                 Err(e)
                     if reveal
                         && e.downcast_ref::<DaemonError>()
@@ -1369,7 +1383,7 @@ fn run(cli: Cli) -> Result<i32> {
                         ConfirmAction::Reveal { key: key.clone() },
                         "confirm showing it",
                     )?;
-                    client.get_field(&v.path, &key, field, Some(&grant))?
+                    client.fill_field(&v.path, &key, field, Some(&grant), page)?
                 }
                 r => r?,
             };
@@ -1447,6 +1461,26 @@ fn run(cli: Cli) -> Result<i32> {
                         n => format!("Locked {n} vault(s)."),
                     }
                 );
+            }
+            Ok(EXIT_OK)
+        }
+        Command::Logins { url, json } => {
+            let logins = match Client::existing() {
+                Some(c) => match c.request(&Request::Logins { url })? {
+                    Response::Logins { logins } => logins,
+                    _ => vec![],
+                },
+                None => vec![],
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&logins)?);
+            } else if logins.is_empty() {
+                println!("No login fits (or no vault is unlocked).");
+            } else {
+                for l in &logins {
+                    let user = l.username.as_deref().unwrap_or("-");
+                    println!("{}\t{}\t{}\t{}", l.vault, l.key, user, l.url);
+                }
             }
             Ok(EXIT_OK)
         }
