@@ -416,3 +416,56 @@ test("vault page: open with passkey, add items, show and copy, confirm a closed 
     await ap.cleanup();
   }
 });
+
+test("vault popup: items for the current site first, show and copy behind the passkey", async ({ page }) => {
+  const ap = await sandbox();
+  try {
+    await virtualAuthenticator(page);
+    await setupVault(page, ap);
+    const origin = `http://localhost:${ap.port}`;
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin });
+
+    await page.goto(`${origin}/vault`);
+    await page.getByRole("button", { name: /e2e/ }).click();
+    await page.getByRole("button", { name: "Open with passkey" }).click();
+    for (const [name, url, user, pass] of [
+      ["mail/fastmail", "https://www.fastmail.com", "leo@example.org", "mail-pass-1"],
+      ["web/github", "https://github.com", "octo", "hunter2-pass"],
+      ["web/hetzner", "https://accounts.hetzner.com", "ops", "hetzner-pass"],
+    ]) {
+      await page.getByRole("button", { name: "New" }).click();
+      await vaultField(page, "Name").fill(name);
+      await vaultField(page, "URL").fill(url);
+      await vaultField(page, "Username").fill(user);
+      await vaultField(page, "Password").fill(pass);
+      await page.getByRole("button", { name: "Save" }).click();
+      await expect(page.getByRole("heading", { name })).toBeVisible();
+    }
+
+    await page.setViewportSize({ width: 640, height: 460 });
+    await page.emulateMedia({ colorScheme: "light" });
+    const site = encodeURIComponent("https://github.com/login");
+    await page.goto(`${origin}/vault?popup&site=${site}`);
+    await page.getByRole("button", { name: /e2e/ }).click();
+    await page.getByRole("button", { name: "Open with passkey" }).click();
+
+    // The site's login is first and chosen; editing stays on the full page.
+    await expect(page.locator(".vault-group").first()).toContainText("github.com");
+    await expect(page.locator(".vault-row").first()).toContainText("web/github");
+    await expect(page.getByRole("heading", { name: "web/github" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "New" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Edit" })).toHaveCount(0);
+    expect(page.url()).toContain("popup");
+
+    const password = page.locator(".vf").filter({ hasText: /^Password/ });
+    await expect(password).toContainText("••••");
+    await password.getByRole("button", { name: "Show" }).click();
+    await expect(password).toContainText("hunter2-pass");
+    if (process.env.POPUP_SHOT) await page.screenshot({ path: process.env.POPUP_SHOT });
+    await password.getByRole("button", { name: "Copy" }).click();
+    await expect(page.getByText("Password copied.")).toBeVisible();
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe("hunter2-pass");
+  } finally {
+    await ap.cleanup();
+  }
+});

@@ -166,9 +166,10 @@ Version 1 files still load; the first unlock rewrites them as version 2 (values 
 
 - **Which passkeys?** Any with WebAuthn PRF: YubiKey 5 and other FIDO2 keys, iCloud Keychain, Google Password Manager, 1Password, Bitwarden, in current Chrome, Safari, Firefox or Edge.
 - **Remote machine?** `ssh -L 47117:localhost:47117 host`, then open the link locally (any forwarded port works).
+- **Password popup:** `/vault?popup&site=<url>` is a compact view (search, list, detail; the logins for that site first) for a browser to show over a page; Werk Desktop's ⋯ menu → Passwords opens it. Every shown or copied value still asks for the passkey.
 - **Everything lost (laptop, server, agentpass)?** A paper key and the backup repository are enough: [docs/emergency.md](docs/emergency.md).
 - **Lost passkey?** Unlock with a paper key (`agentpass unlock --paper-key`) or a backup passkey; without either, values can't be recovered. Add both: `agentpass passkey add`, `agentpass recovery add`.
-- **Env vars:** `AGENTPASS_FILE`, `AGENTPASS_PORT` (default 47117), `AGENTPASS_RUNTIME_DIR`, `AGENTPASS_IDLE_EXIT_SECS`.
+- **Env vars:** `AGENTPASS_FILE`, `AGENTPASS_PORT` (default 47117; when another user's daemon holds it, 47200 + uid % 700, else a random port), `AGENTPASS_RUNTIME_DIR`, `AGENTPASS_IDLE_EXIT_SECS`.
 
 ## Development
 

@@ -217,3 +217,39 @@ button.chip.active { background: var(--raised); color: var(--text); border-color
 .gen { display: flex; align-items: center; gap: .6rem; margin: -.4rem 0 1.2rem; font: .76rem var(--mono); }
 .gen input[type=number] { width: 5rem; padding: .3rem .5rem; font-size: .8rem; }
 .gen .check { display: inline-flex; align-items: center; gap: .35rem; width: auto; height: auto; margin: 0; background: none; color: var(--muted); font-weight: 400; cursor: pointer; }
+
+/* ---- /vault?popup: the compact view over a page (Werk Desktop's password button) ---- */
+html.popup, html.popup body { height: 100%; overflow: hidden; }
+html.popup body { border: 1px solid var(--line-strong); }
+main.vault-main.popup { max-width: none; min-height: 0; height: 100%; padding: .7rem .8rem; justify-content: flex-start; }
+main.popup h1 { font-size: 1rem; }
+main.popup > p, main.popup .hint { font-size: .85rem; }
+.vault-app.popup { grid-template-columns: 14.5rem 1fr; gap: 0; min-height: 0; height: 100%; }
+.vault-app.popup .vault-side { padding-right: .7rem; min-height: 0; }
+.vault-app.popup .vault-items { max-height: none; flex: 1; min-height: 0; }
+.vault-app.popup .vault-detail { padding: .2rem 0 0 1rem; overflow: auto; scrollbar-width: none; }
+.vault-app.popup .vault-detail::-webkit-scrollbar { display: none; }
+.vault-app.popup .vf { grid-template-columns: 6.2rem 1fr auto; gap: .6rem; }
+.vault-app.popup .vault-title { margin-bottom: .6rem; }
+.vault-group {
+  display: flex; justify-content: space-between; gap: .5rem; padding: .55rem .6rem .2rem;
+  font: .66rem var(--mono); color: var(--faint); text-transform: lowercase; letter-spacing: .03em;
+}
+.vault-group span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-transform: none; }
+.vault-empty { font-size: .8rem; padding: .1rem .6rem .4rem; margin: 0; }
+.icon-btn {
+  display: inline-grid; place-items: center; width: 1.9rem; height: 1.9rem; padding: 0;
+  border: 0; border-radius: 7px; background: transparent; color: var(--muted); cursor: pointer;
+}
+.icon-btn:hover:not(:disabled) { background: var(--soft); color: var(--text); }
+.icon-btn:disabled { opacity: .45; cursor: not-allowed; }
+@media (prefers-color-scheme: light) {
+  html.popup {
+    --bg: #ffffff; --panel: #ffffff; --soft: #f4f4f5; --raised: #ececee;
+    --text: #18181b; --code: #3f3f46; --muted: #6b6f76; --faint: #9a9ea5;
+    --line: #e7e7ea; --line-strong: #d4d4d8;
+    --accent: #1f9d6b; --accent-ink: #ffffff; --accent-soft: rgba(31, 157, 107, .1);
+    --error: #c2410c; --error-soft: rgba(194, 65, 12, .07);
+    color-scheme: light;
+  }
+}

@@ -1990,6 +1990,14 @@ fn acquire_lock(dir: &Path) -> Result<std::fs::File> {
     Ok(f)
 }
 
+/// This user's fallback web port when another user's daemon holds
+/// [`DEFAULT_PORT`]: 47200 + uid % 700, the same after every restart.
+pub fn user_port() -> u16 {
+    // SAFETY: getuid never fails.
+    let uid = unsafe { libc::getuid() };
+    47200 + (uid % 700) as u16
+}
+
 async fn bind_web() -> Result<tokio::net::TcpListener> {
     let port = match std::env::var("AGENTPASS_PORT") {
         Ok(p) => p
@@ -2000,6 +2008,16 @@ async fn bind_web() -> Result<tokio::net::TcpListener> {
     match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
         Ok(l) => Ok(l),
         Err(e) if port != 0 => {
+            // On a shared machine another user's daemon holds the default port. A
+            // port derived from the uid stays the same across restarts, so a
+            // forwarded port (ssh -L, Werk Desktop's password popup) keeps working.
+            let own = user_port();
+            if port == DEFAULT_PORT {
+                if let Ok(l) = tokio::net::TcpListener::bind(("127.0.0.1", own)).await {
+                    log!("port {port} unavailable ({e}); using this user's port {own}");
+                    return Ok(l);
+                }
+            }
             log!("port {port} unavailable ({e}); using a random port");
             Ok(tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?)
         }
