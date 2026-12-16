@@ -432,20 +432,33 @@ fn vault_view(props: &ViewProps) -> Html {
                 .find(|s| on_site(Some(site), s))
                 .map(|s| s.key.clone())
         });
+        // The offer comes for a login already saved when the browser could not
+        // look (vault locked there): show that one instead of a second copy.
+        let saved = props.popup.site.as_deref().and_then(|site| {
+            let user = props.popup.user.as_deref()?;
+            props
+                .info
+                .vault
+                .secrets
+                .iter()
+                .find(|s| on_site(Some(site), s) && s.username.as_deref() == Some(user))
+                .map(|s| s.key.clone())
+        });
         let save = props.popup.save;
-        use_state(move || {
-            if save {
-                Sel::New
-            } else {
-                first.map_or(Sel::None, Sel::Item)
-            }
+        use_state(move || match saved {
+            Some(key) if save => Sel::Item(key),
+            _ if save => Sel::New,
+            _ => first.map_or(Sel::None, Sel::Item),
         })
     };
     let draft = use_state(|| props.popup.draft(&props.info.vault.secrets));
     let shown = use_state(BTreeMap::<String, (String, Option<u64>)>::new);
     let busy = use_state(|| None::<String>);
     let error = use_state(|| None::<String>);
-    let notice = use_state(|| None::<String>);
+    let notice = use_state(|| {
+        (props.popup.save && matches!(*sel, Sel::Item(_)))
+            .then(|| "This login is saved already.".to_owned())
+    });
 
     let select = {
         let (sel, shown, error, notice) =

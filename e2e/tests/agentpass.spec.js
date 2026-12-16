@@ -514,6 +514,15 @@ test("vault popup save offer: a new login for the site, password typed in the po
     const password = page.locator(".vf").filter({ hasText: /^Password/ });
     await password.getByRole("button", { name: "Show" }).click();
     await expect(password).toContainText("typed-in-popup");
+
+    // Offered again for the same user: the saved login, not a second copy.
+    // A fresh popup (as Werk Desktop opens it), not a reload of this one.
+    await page.goto("about:blank");
+    await page.goto(`${origin}/vault?popup&save&site=${site}&user=octo%40example.org`);
+    await page.getByRole("button", { name: /e2e/ }).click();
+    await page.getByRole("button", { name: "Open with passkey" }).click();
+    await expect(page.getByRole("heading", { name: "web/github" })).toBeVisible();
+    await expect(page.getByText("This login is saved already.")).toBeVisible();
   } finally {
     await ap.cleanup();
   }
