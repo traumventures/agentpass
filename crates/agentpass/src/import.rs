@@ -1,5 +1,5 @@
 //! Reads the CSV exports of other password managers (Bitwarden, 1Password,
-//! Chrome, KeePass/KeePassXC) into items, and plans what an import adds to a
+//! Chrome, KeePass/KeePassXC, Proton Pass) into items, and plans what an import adds to a
 //! vault: names that pass [`vault::validate_key_name`], no duplicates of what
 //! is already there or earlier in the file.
 //!
@@ -21,6 +21,7 @@ pub enum Source {
     OnePassword,
     Chrome,
     Keepass,
+    Proton,
 }
 
 impl Source {
@@ -30,12 +31,16 @@ impl Source {
             Source::OnePassword => "1Password",
             Source::Chrome => "Chrome",
             Source::Keepass => "KeePass",
+            Source::Proton => "Proton Pass",
         }
     }
 }
 
 /// One row of an export.
 pub struct Entry {
+    /// Position among the rows [`parse`] returned (1-based): what a sort file
+    /// refers to.
+    pub row: usize,
     /// `folder/name`, valid as a vault key (before collisions are resolved).
     pub key: String,
     pub kind: ItemType,
@@ -51,6 +56,7 @@ enum Col {
     Name,
     Url,
     Username,
+    Email,
     Password,
     Totp,
     Notes,
@@ -88,13 +94,15 @@ const COLUMNS: &[(Col, &[&str])] = &[
             "user",
         ],
     ),
+    (Col::Email, &["email", "e-mail"]),
     (Col::Password, &["password", "login password"]),
     (
         Col::Totp,
         &["totp", "login totp", "otpauth", "one-time password", "otp"],
     ),
     (Col::Notes, &["notes", "note", "comments", "comment"]),
-    (Col::Folder, &["folder", "group"]),
+    // Proton Pass names the vault a row comes from.
+    (Col::Folder, &["folder", "group", "vault"]),
     (Col::Type, &["type"]),
     (Col::Tags, &["tags"]),
     (Col::Extra, &["fields"]),
@@ -164,7 +172,8 @@ pub fn parse(source: Source, input: impl Read) -> Result<Vec<Entry>> {
             }
         }
         let get = |c: Col| cell.get(&(c as u8)).map(|v| v.as_str());
-        if let Some(entry) = entry(source, &get) {
+        if let Some(mut entry) = entry(source, &get) {
+            entry.row = out.len() + 1;
             out.push(entry);
         }
     }
@@ -176,7 +185,10 @@ fn entry<'a>(source: Source, get: &dyn Fn(Col) -> Option<&'a str>) -> Option<Ent
         // 1Password and Bitwarden list several URLs; the first is the login page.
         u.split([',', '\n']).next().unwrap_or(u).trim().to_owned()
     });
-    let username = get(Col::Username).map(str::to_owned);
+    // Proton Pass has both; the email is the login where the user name is empty.
+    let username = get(Col::Username)
+        .or_else(|| get(Col::Email))
+        .map(str::to_owned);
     let mut notes = get(Col::Notes).map(str::to_owned).unwrap_or_default();
     if let Some(extra) = get(Col::Extra) {
         // Bitwarden's custom fields, one `name: value` per line.
@@ -187,10 +199,19 @@ fn entry<'a>(source: Source, get: &dyn Fn(Col) -> Option<&'a str>) -> Option<Ent
     }
     let notes = Zeroizing::new(notes);
     let declared = get(Col::Type).map(str::to_lowercase);
-    if matches!(declared.as_deref(), Some("identity" | "ssh key" | "sshkey")) {
+    // Identities and Proton's email aliases hold nothing to log in with; SSH
+    // keys do not fit an item's fields.
+    if matches!(
+        declared.as_deref(),
+        Some("identity" | "ssh key" | "sshkey" | "alias")
+    ) {
         return None;
     }
-    let kind = if get(Col::Number).is_some() || declared.as_deref() == Some("card") {
+    let kind = if get(Col::Number).is_some()
+        || matches!(
+            declared.as_deref(),
+            Some("card" | "creditcard" | "credit card")
+        ) {
         ItemType::Card
     } else if matches!(
         declared.as_deref(),
@@ -258,6 +279,7 @@ fn entry<'a>(source: Source, get: &dyn Fn(Col) -> Option<&'a str>) -> Option<Ent
         })
         .unwrap_or_default();
     Some(Entry {
+        row: 0,
         key: key_for(&folder, &name),
         kind,
         url: url.map(|u| u.chars().take(2048).collect()),
@@ -447,6 +469,104 @@ fn fingerprint(e: &Entry) -> Vec<u8> {
     h.finalize().to_vec()
 }
 
+/// What an agent may see of a row to sort it: no field value (password,
+/// TOTP seed, note, card number) and not even which fields there are.
+#[derive(serde::Serialize)]
+pub struct RowMeta<'a> {
+    pub id: usize,
+    pub key: &'a str,
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<&'a str>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub labels: &'a [String],
+}
+
+pub fn metadata(entries: &[Entry]) -> Vec<RowMeta<'_>> {
+    entries
+        .iter()
+        .map(|e| RowMeta {
+            id: e.row,
+            key: &e.key,
+            kind: e.kind.as_str(),
+            url: e.url.as_deref(),
+            host: e.url.as_deref().map(host).filter(|h| !h.is_empty()),
+            username: e.username.as_deref(),
+            labels: &e.labels,
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Class {
+    #[serde(alias = "geschäftlich", alias = "geschaeftlich")]
+    Business,
+    #[serde(alias = "privat")]
+    Private,
+    #[serde(alias = "unsicher")]
+    Unsure,
+}
+
+impl Class {
+    pub fn label(self) -> &'static str {
+        match self {
+            Class::Business => "business",
+            Class::Private => "private",
+            Class::Unsure => "unsure",
+        }
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct SortItem {
+    pub id: usize,
+    /// The row's key from the metadata; checked so a sort file of another
+    /// export cannot pick the wrong rows.
+    #[serde(default)]
+    pub key: Option<String>,
+    pub class: Class,
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// A sort file (an agent's proposal): `{"items": [{"id", "key", "class",
+/// "reason"}]}` or the bare list.
+pub fn read_sort(text: &str, entries: &[Entry]) -> Result<BTreeMap<usize, SortItem>> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum File {
+        Wrapped { items: Vec<SortItem> },
+        List(Vec<SortItem>),
+    }
+    let items = match serde_json::from_str::<File>(text).context("reading the sort file")? {
+        File::Wrapped { items } | File::List(items) => items,
+    };
+    let mut out = BTreeMap::new();
+    for item in items {
+        let Some(e) = entries.iter().find(|e| e.row == item.id) else {
+            bail!(
+                "the sort file names row {} which this export does not have",
+                item.id
+            );
+        };
+        if let Some(key) = item.key.as_deref().filter(|k| *k != e.key) {
+            bail!(
+                "the sort file is for another export: row {} is {:?} here, {key:?} there",
+                item.id,
+                e.key
+            );
+        }
+        out.insert(item.id, item);
+    }
+    Ok(out)
+}
+
 /// Checks a planned key once more before anything is written.
 pub fn check(plan: &Plan) -> Result<()> {
     for e in &plan.new {
@@ -567,6 +687,7 @@ mod tests {
 
     fn login(key: &str, url: &str, user: &str, pw: &str) -> Entry {
         Entry {
+            row: 0,
             key: key.to_owned(),
             kind: ItemType::Login,
             url: Some(url.to_owned()),
@@ -578,6 +699,7 @@ mod tests {
 
     fn note(key: &str, text: &str) -> Entry {
         Entry {
+            row: 0,
             key: key.to_owned(),
             kind: ItemType::Note,
             url: None,
@@ -585,6 +707,77 @@ mod tests {
             labels: Vec::new(),
             fields: vec![("note", Zeroizing::new(text.to_owned()))],
         }
+    }
+
+    #[test]
+    fn proton_pass_types_vaults_and_email() {
+        let csv = "type,name,url,email,username,password,note,totp,createTime,modifyTime,vault\n\
+            login,Hetzner,https://accounts.hetzner.com/login,leo@traumventures.de,,hz-pass,,otpauth://totp/x?secret=JBSWY3DP,1,2,Work\n\
+            login,Netflix,https://www.netflix.com,leo@example.com,leo,nf-pass,,,1,2,Personal\n\
+            note,Server-Notiz,,,,,root pw im Safe,,1,2,Work\n\
+            creditCard,Visa,,,,,4111 1111 1111 1111,,1,2,Personal\n\
+            alias,alias@pm.me,,alias@pm.me,,,,,1,2,Personal\n";
+        let entries = parse(Source::Proton, csv.as_bytes()).unwrap();
+        let rows: Vec<_> = entries
+            .iter()
+            .map(|e| (e.row, e.key.as_str(), e.kind, e.username.as_deref()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (
+                    1,
+                    "Work/Hetzner",
+                    ItemType::Login,
+                    Some("leo@traumventures.de")
+                ),
+                (2, "Personal/Netflix", ItemType::Login, Some("leo")),
+                (3, "Work/Server-Notiz", ItemType::Note, None),
+                (4, "Personal/Visa", ItemType::Card, None),
+            ]
+        );
+        assert_eq!(
+            fields(&entries[0]),
+            [
+                ("password", "hz-pass"),
+                ("totp", "otpauth://totp/x?secret=JBSWY3DP")
+            ]
+        );
+    }
+
+    #[test]
+    fn metadata_holds_no_values_and_sort_files_are_checked() {
+        let entries = vec![
+            Entry {
+                row: 1,
+                ..login(
+                    "Work/Hetzner",
+                    "https://accounts.hetzner.com/",
+                    "leo",
+                    "hz-pass",
+                )
+            },
+            Entry {
+                row: 2,
+                ..note("Work/Notiz", "root pw im Safe")
+            },
+        ];
+        let json = serde_json::to_string(&metadata(&entries)).unwrap();
+        assert!(
+            !json.contains("hz-pass") && !json.contains("root pw") && !json.contains("password")
+        );
+        assert!(json.contains(r#""host":"accounts.hetzner.com""#), "{json}");
+        let sort = read_sort(
+            r#"{"items":[{"id":1,"key":"Work/Hetzner","class":"geschäftlich","reason":"Hosting"},{"id":2,"class":"unsure"}]}"#,
+            &entries,
+        )
+        .unwrap();
+        assert_eq!(
+            (sort[&1].class, sort[&2].class),
+            (Class::Business, Class::Unsure)
+        );
+        assert!(read_sort(r#"[{"id":1,"key":"Other","class":"private"}]"#, &entries).is_err());
+        assert!(read_sort(r#"[{"id":9,"class":"private"}]"#, &entries).is_err());
     }
 
     #[test]

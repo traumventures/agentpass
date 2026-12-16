@@ -109,6 +109,20 @@ agentpass request production/STRIPE_KEY -d "Stripe key"   # 1. stdout: link, std
 agentpass wait <ID>                                        # 3. prints production/STRIPE_KEY
 ```
 
+## Sorting an import (business or private)
+
+When the user wants to move only some rows of another password manager's CSV export (e.g. the business ones into the company vault), you sort the rows; the values never pass through you:
+
+1. Run `agentpass import --from proton FILE.csv --metadata` (or `bitwarden`, `1password`, `chrome`, `keepass`). It prints id, key, type, URL, host, user name and folder/vault per row, never a password, TOTP seed, note or card number. **Never open, `cat` or parse the CSV yourself.**
+2. Sort every row as `business`, `private` or `unsure`, with a short reason. Business: company domains and user names (the user's company, its products), hosting, cloud, code, payment and developer services (Hetzner, Cloudflare, GitHub, Stripe, …), API keys and repo secrets. Private: cards, banking, streaming, social media, shopping, personal mail. Unsure when the metadata does not tell.
+3. Write the result to a file next to the CSV, e.g. `sort.json`:
+   ```json
+   {"items": [{"id": 1, "key": "Work/Hetzner", "class": "business", "reason": "Hosting, company mail"}]}
+   ```
+4. Tell the user the command and leave it to them (it shows a checklist, business preselected, unsure and private not; cards are left out):
+   `agentpass --file <company vault> import --from proton FILE.csv --sort sort.json`
+   Afterwards it offers to delete the CSV.
+
 ## Folders and several vaults
 
 Secret names may contain folders: `production/DB_PASSWORD`, `testing/DB_PASSWORD`. Choose the folder matching the environment the user asked for.

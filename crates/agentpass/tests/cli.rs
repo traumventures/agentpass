@@ -650,7 +650,18 @@ fn imports_a_bitwarden_export_once() {
         "needs --yes"
     );
 
-    let out = sb.run(&["import", "--from", "bitwarden", file, "--yes"], None);
+    let out = sb.run(
+        &[
+            "import",
+            "--from",
+            "bitwarden",
+            file,
+            "--agents",
+            "use",
+            "--yes",
+        ],
+        None,
+    );
     assert!(
         out.status.success(),
         "{}",
@@ -669,4 +680,71 @@ fn imports_a_bitwarden_export_once() {
         b"s3cret-pw"
     );
     assert_eq!(sb.run(&["get", "WLAN"], None).stdout, b"pw: wlan-pw");
+}
+
+#[test]
+fn sorts_a_proton_export_from_metadata_without_values() {
+    let mut sb = Sandbox::new();
+    sb.start_daemon();
+    let csv = sb.dir.path().join("proton.csv");
+    std::fs::write(
+        &csv,
+        "type,name,url,email,username,password,note,totp,createTime,modifyTime,vault\n\
+         login,Hetzner,https://accounts.hetzner.com/,leo@firma.de,,hz-pw,,,1,2,Work\n\
+         login,Netflix,https://www.netflix.com/,leo@privat.de,,nf-pw,,,1,2,Personal\n\
+         login,Forum,https://forum.example/,leo,,fo-pw,,,1,2,Personal\n\
+         creditCard,Visa,,,,,card-no,,1,2,Personal\n",
+    )
+    .unwrap();
+    let file = csv.to_str().unwrap();
+
+    let out = sb.run(&["import", "--from", "proton", file, "--metadata"], None);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let meta = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        meta.contains("\"host\": \"accounts.hetzner.com\""),
+        "{meta}"
+    );
+    for value in ["hz-pw", "nf-pw", "fo-pw", "card-no"] {
+        assert!(!meta.contains(value), "{value} in {meta}");
+    }
+
+    let sort = sb.dir.path().join("sort.json");
+    std::fs::write(
+        &sort,
+        r#"{"items":[{"id":1,"key":"Work/Hetzner","class":"business","reason":"Hosting"},
+            {"id":2,"key":"Personal/Netflix","class":"private","reason":"Streaming"},
+            {"id":3,"class":"unsure"},{"id":4,"class":"business"}]}"#,
+    )
+    .unwrap();
+    let out = sb.run(
+        &[
+            "import",
+            "--from",
+            "proton",
+            file,
+            "--sort",
+            sort.to_str().unwrap(),
+            "--yes",
+        ],
+        None,
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(
+        err.contains("1 cards left out") && err.contains("not shared"),
+        "{err}"
+    );
+    let list = String::from_utf8_lossy(&sb.run(&["list"], None).stdout).into_owned();
+    assert!(list.contains("Work/Hetzner"), "{list}");
+    for other in ["Netflix", "Forum", "Visa"] {
+        assert!(!list.contains(other), "{other} in {list}");
+    }
+    // Imported items are closed to agents unless --agents use.
+    sb.unlock(900);
+    assert!(!sb.run(&["get", "Work/Hetzner"], None).status.success());
 }

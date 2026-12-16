@@ -359,12 +359,24 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
         /// Whether agents may use the imported logins and notes: use or none
-        /// (default: use). Cards are always none.
+        /// (default: none; open single items later with `agents KEY use`).
+        /// Cards are always none.
         #[arg(long, value_name = "ACCESS")]
         agents: Option<vault::AgentAccess>,
-        /// Import without asking (needed when not at a terminal).
+        /// Import without asking (needed when not at a terminal). With
+        /// --sort: only the rows sorted as business.
         #[arg(long)]
         yes: bool,
+        /// Print each row's metadata as JSON (id, key, type, URL, host, user
+        /// name, folder/vault) without any value, for an agent to sort the
+        /// rows. Needs no vault.
+        #[arg(long, conflicts_with_all = ["dry_run", "sort", "agents", "yes"])]
+        metadata: bool,
+        /// A sort file ({"items": [{"id", "key", "class", "reason"}]}, class
+        /// business, private or unsure): offers only the rows, preselects
+        /// business, leaves out cards.
+        #[arg(long, value_name = "FILE")]
+        sort: Option<PathBuf>,
     },
     /// Print the agent skill (SKILL.md) that teaches coding agents to use
     /// agentpass safely.
@@ -998,9 +1010,14 @@ fn run(cli: Cli) -> Result<i32> {
             dry_run,
             agents,
             yes,
+            metadata,
+            sort,
         } => {
+            if metadata {
+                return import_metadata(from, &csv);
+            }
             let v = locate(vault_arg)?;
-            import_csv(&v, from, &csv, dry_run, agents, yes)
+            import_csv(&v, from, &csv, dry_run, agents, yes, sort.as_deref())
         }
         Command::Generate {
             key,
@@ -1873,6 +1890,28 @@ fn unlock_with_paper_key(v: &Vault) -> Result<i32> {
     Ok(EXIT_OK)
 }
 
+fn read_import(from: crate::import::Source, file: &Path) -> Result<Vec<crate::import::Entry>> {
+    let input = std::fs::File::open(file)
+        .map_err(|e| exit(EXIT_USAGE, format!("{}: {e}", file.display())))?;
+    crate::import::parse(from, input).map_err(|e| exit(EXIT_USAGE, format!("{e:#}")))
+}
+
+/// The values never leave this function: an agent sorting the rows sees
+/// what `import::metadata` keeps, whatever it is told.
+fn import_metadata(from: crate::import::Source, file: &Path) -> Result<i32> {
+    let entries = read_import(from, file)?;
+    let out = serde_json::json!({
+        "source": from.label(),
+        "items": crate::import::metadata(&entries),
+    });
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    eprintln!(
+        "{} rows, without passwords, TOTP seeds, notes or card numbers",
+        entries.len()
+    );
+    Ok(EXIT_OK)
+}
+
 fn import_csv(
     v: &Vault,
     from: crate::import::Source,
@@ -1880,23 +1919,67 @@ fn import_csv(
     dry_run: bool,
     agents: Option<vault::AgentAccess>,
     yes: bool,
+    sort: Option<&Path>,
 ) -> Result<i32> {
-    let input = std::fs::File::open(file)
-        .map_err(|e| exit(EXIT_USAGE, format!("{}: {e}", file.display())))?;
-    let entries =
-        crate::import::parse(from, input).map_err(|e| exit(EXIT_USAGE, format!("{e:#}")))?;
-    let plan = crate::import::plan(&v.file.secrets, entries);
+    use crate::import::Class;
+    let mut entries = read_import(from, file)?;
+    let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    let sort = match sort {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| exit(EXIT_USAGE, format!("{}: {e}", path.display())))?;
+            let sort = crate::import::read_sort(&text, &entries)
+                .map_err(|e| exit(EXIT_USAGE, format!("{e:#}")))?;
+            let before = entries.len();
+            entries.retain(|e| e.kind != vault::ItemType::Card);
+            if entries.len() < before {
+                eprintln!(
+                    "{} cards left out: they come over only after the audit",
+                    before - entries.len()
+                );
+            }
+            if v.file.scope != Some(vault::Scope::Shared) {
+                eprintln!(
+                    "warning: vault {} is not shared; a sorted import is meant for the company vault \
+                     (pick it with --file, or `agentpass name --scope shared`)",
+                    v.name()
+                );
+            }
+            Some(sort)
+        }
+        None => None,
+    };
+    let class_of = |e: &crate::import::Entry| {
+        sort.as_ref()
+            .and_then(|s| s.get(&e.row))
+            .map_or((Class::Unsure, ""), |s| (s.class, s.reason.as_str()))
+    };
+    let mut plan = crate::import::plan(&v.file.secrets, entries);
     crate::import::check(&plan)?;
-    for e in &plan.new {
-        let names: Vec<&str> = e.fields.iter().map(|(n, _)| *n).collect();
-        println!(
-            "+ {}\t{}\t{}\t{}\t{}",
-            e.key,
-            e.kind.as_str(),
-            e.url.as_deref().unwrap_or("-"),
-            e.username.as_deref().unwrap_or("-"),
-            names.join(",")
-        );
+    if sort.is_some() {
+        for e in &plan.new {
+            let (class, reason) = class_of(e);
+            println!(
+                "{}\t{}\t{}\t{}\t{}\t{reason}",
+                class.label(),
+                e.key,
+                e.kind.as_str(),
+                e.url.as_deref().unwrap_or("-"),
+                e.username.as_deref().unwrap_or("-"),
+            );
+        }
+    } else {
+        for e in &plan.new {
+            let names: Vec<&str> = e.fields.iter().map(|(n, _)| *n).collect();
+            println!(
+                "+ {}\t{}\t{}\t{}\t{}",
+                e.key,
+                e.kind.as_str(),
+                e.url.as_deref().unwrap_or("-"),
+                e.username.as_deref().unwrap_or("-"),
+                names.join(",")
+            );
+        }
     }
     for (e, existing) in &plan.duplicates {
         println!("= {}\talready in the vault as {existing}", e.key);
@@ -1911,8 +1994,52 @@ fn import_csv(
     if dry_run || plan.new.is_empty() {
         return Ok(EXIT_OK);
     }
-    let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
-    if !yes {
+    if sort.is_some() {
+        let business: Vec<bool> = plan
+            .new
+            .iter()
+            .map(|e| class_of(e).0 == Class::Business)
+            .collect();
+        let picked: Vec<bool> = if yes || !interactive {
+            if !yes {
+                return Err(exit(
+                    EXIT_USAGE,
+                    "pass --yes to import the business rows without a terminal",
+                ));
+            }
+            business
+        } else {
+            let labels: Vec<String> = plan
+                .new
+                .iter()
+                .map(|e| {
+                    let (class, reason) = class_of(e);
+                    let host = e.url.as_deref().unwrap_or("-");
+                    let user = e.username.as_deref().unwrap_or("-");
+                    format!("{}  {host}  {user}  [{}: {reason}]", e.key, class.label())
+                })
+                .collect();
+            let chosen = dialoguer::MultiSelect::new()
+                .with_prompt(
+                    "Import which rows? (space toggles, enter imports; business is preselected)",
+                )
+                .items(&labels)
+                .defaults(&business)
+                .max_length(20)
+                .interact()?;
+            let mut picked = vec![false; plan.new.len()];
+            for i in chosen {
+                picked[i] = true;
+            }
+            picked
+        };
+        let mut keep = picked.into_iter();
+        plan.new.retain(|_| keep.next().unwrap_or(false));
+        if plan.new.is_empty() {
+            eprintln!("Nothing picked, nothing imported.");
+            return Ok(EXIT_OK);
+        }
+    } else if !yes {
         if !interactive {
             return Err(exit(EXIT_USAGE, "pass --yes to import without a terminal"));
         }
@@ -1939,7 +2066,7 @@ fn import_csv(
     for e in &plan.new {
         let access = match e.kind {
             vault::ItemType::Card => vault::AgentAccess::None,
-            _ => agents.unwrap_or(vault::AgentAccess::Use),
+            _ => agents.unwrap_or(vault::AgentAccess::None),
         };
         v.set_meta(
             &e.key,
@@ -1981,10 +2108,26 @@ fn import_csv(
             );
         }
     }
-    eprintln!(
-        "{} holds every password in plain text: delete it now (and empty the trash).",
-        file.display()
-    );
+    let delete = interactive
+        && dialoguer::Confirm::new()
+            .with_prompt(format!(
+                "{} holds every password in plain text. Delete it now?",
+                file.display()
+            ))
+            .default(true)
+            .interact()?;
+    if delete {
+        std::fs::remove_file(file)?;
+        eprintln!(
+            "Deleted {}. Empty the trash too, and delete other copies (Downloads, iCloud, mail attachments).",
+            file.display()
+        );
+    } else {
+        eprintln!(
+            "{} holds every password in plain text: delete it now (and empty the trash).",
+            file.display()
+        );
+    }
     Ok(EXIT_OK)
 }
 
