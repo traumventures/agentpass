@@ -155,6 +155,7 @@ Version 1 files still load; the first unlock rewrites them as version 2 (values 
   - Items of a vault from before signed metadata are signed on the first unlock as they are; its keys, scope and owners once with `agentpass verify --accept` (adding or removing a key asks for that first).
   - `unlock --paper-key` needs no passkey: it is the way back when the passkeys are lost, and the paper key opens the file offline anyway.
   - `backup` writes every value, closed ones too, without a passkey, but only age-encrypted to the paper keys signed into the vault key file (it refuses while the keys were changed by hand): a paper key opens the vault anyway. The KeePass file inside has the fixed password `agentpass`; the age layer protects it. Old exports stay in the repository's history, like old vault files: removing a paper key does not lock it out of them.
+- **Audit:** scope, threat model and known limits for an external review: [docs/audit.md](docs/audit.md) (no external audit yet).
 - **Tested:** memory scans of the running daemon (key only in a locked no-dump page, gone after `lock`), ptrace/core-dump denial, browser E2E with a virtual PRF authenticator.
 
 **Not covered:** while unlocked, any process of your user can ask for the secrets open to agents (that's how the agent uses them); root/kernel; what a program does with a value after you pipe it in.
