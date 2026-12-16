@@ -471,6 +471,7 @@ impl Daemon {
                 key,
                 field,
                 grant,
+                url,
             } => {
                 let v = load_vault(&vault_path)?;
                 self.reap();
@@ -512,14 +513,16 @@ impl Daemon {
                     ),
                 };
                 let is_granted = granted.is_some();
-                let opened = match granted {
-                    Some(g) => v.open_field(&g.key, &key, &field),
-                    None => {
-                        let u = st.unlocked.get(v.id()).ok_or_else(|| locked_fail(&v))?;
-                        v.open_field(&u.key, &key, &field)
-                    }
+                let vault_key = match granted {
+                    Some(g) => &g.key,
+                    None => &st.unlocked.get(v.id()).ok_or_else(|| locked_fail(&v))?.key,
+                };
+                if let Some(page) = url.as_deref() {
+                    fill_allowed(&v, vault_key, &key, item, page)?;
                 }
-                .map_err(|e| Fail::internal(format!("{key}.{field}: {e}")))?;
+                let opened = v
+                    .open_field(vault_key, &key, &field)
+                    .map_err(|e| Fail::internal(format!("{key}.{field}: {e}")))?;
                 drop(st);
                 // The sealed binding decides, not the declaration in the
                 // file: whoever can write it can close an item, not open it.
@@ -534,6 +537,20 @@ impl Daemon {
                 }
                 let plain = opened.value;
                 Ok((Response::Secret { len: plain.len() }, Some(plain)))
+            }
+            Request::Logins { url } => {
+                self.reap();
+                let paths: Vec<PathBuf> = self.statuses().into_iter().map(|s| s.path).collect();
+                let mut logins = Vec::new();
+                for path in paths {
+                    let Ok(v) = load_vault(&path) else { continue };
+                    let st = self.lock_state();
+                    let Some(u) = st.unlocked.get(v.id()) else {
+                        continue;
+                    };
+                    logins.extend(matching_logins(&v, &u.key, &url));
+                }
+                Ok((Response::Logins { logins }, None))
             }
             Request::Rename {
                 vault_path,
@@ -2118,6 +2135,58 @@ async fn handle_conn(d: &Daemon, mut stream: UnixStream) -> Result<()> {
     }
     write.flush().await?;
     Ok(())
+}
+
+/// Autofill reads only a login whose URL, as signed with the vault key,
+/// names the page's site: a page (or an agent on it) cannot ask for the
+/// password of another site, and editing the file cannot redirect it.
+fn fill_allowed(
+    v: &Vault,
+    key: &PrivateKey,
+    name: &str,
+    item: &vault::Item,
+    page: &str,
+) -> Result<(), Fail> {
+    let declined = |why: &str| Err(Fail::new(ErrorCode::Declined, format!("{name}: {why}")));
+    if item.kind != vault::ItemType::Login {
+        return declined("only logins are filled into pages");
+    }
+    let Some(item_url) = item.url.as_deref().filter(|u| !u.trim().is_empty()) else {
+        return declined("the login has no URL");
+    };
+    if !crate::site::matches(item_url, page) {
+        return declined("the login is for another site");
+    }
+    match v.item_status(key, name) {
+        Ok(vault::MetaCheck::Valid) => Ok(()),
+        _ => declined("its URL is not signed; accept it with `agentpass verify --accept`"),
+    }
+}
+
+/// The signed logins of an unlocked vault that fit `page`.
+fn matching_logins(v: &Vault, key: &PrivateKey, page: &str) -> Vec<ipc::LoginMatch> {
+    let mut out: Vec<ipc::LoginMatch> = v
+        .file
+        .secrets
+        .iter()
+        .filter(|(_, item)| item.kind == vault::ItemType::Login)
+        .filter_map(|(name, item)| {
+            let url = item.url.clone().filter(|u| crate::site::matches(u, page))?;
+            (v.item_status(key, name).ok()? == vault::MetaCheck::Valid).then(|| ipc::LoginMatch {
+                vault: v.name(),
+                vault_path: v.path.clone(),
+                key: name.clone(),
+                description: item.description.clone(),
+                url,
+                username: item.username.clone(),
+                password: item.fields.contains_key("password"),
+                totp: item.fields.contains_key("totp"),
+                agents: v.effective_access(key, name).ok() == Some(AgentAccess::Use),
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| a.key.cmp(&b.key));
+    out
 }
 
 #[cfg(test)]

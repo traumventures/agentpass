@@ -72,6 +72,8 @@ agentpass get github | some-command --password-stdin            # main field (pa
 agentpass get github --field api_key | gh auth login --with-token
 agentpass get github --totp                                      # current 2FA code, fine to read
 agentpass generate github --field password                       # new password for a login
+agentpass logins https://github.com/login --json                # which logins fit a page (metadata only)
+agentpass get github --url https://github.com/login | …          # only if the login's signed URL names that site
 agentpass meta github --type login --url https://github.com --username ops@example.com --label dev
 ```
 

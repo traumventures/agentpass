@@ -76,6 +76,7 @@ fn get(d: &Daemon, path: &Path, key: &str) -> Result<Vec<u8>, Fail> {
         key: key.into(),
         field: None,
         grant: None,
+        url: None,
     })
     .map(|(_, s)| s.unwrap().as_slice().to_vec())
 }
@@ -86,6 +87,7 @@ fn get_granted(d: &Daemon, path: &Path, key: &str, grant: &str) -> Result<Vec<u8
         key: key.into(),
         field: None,
         grant: Some(grant.into()),
+        url: None,
     })
     .map(|(_, s)| s.unwrap().as_slice().to_vec())
 }
@@ -858,6 +860,44 @@ fn the_vault_page_shows_each_field_only_with_a_passkey() {
     assert_eq!(code.value.len(), 6);
     assert!(code.valid_secs.is_some_and(|s| (1..=30).contains(&s)));
     assert!(reveal(&prf, "web/GitHub", "nope", false).is_err());
+
+    // Autofill: only signed logins for the page's site, values only there.
+    unlock(&d, &path, &prf, 900).unwrap();
+    let logins = |url: &str| match d.handle(Request::Logins { url: url.into() }).unwrap().0 {
+        Response::Logins { logins } => logins,
+        other => panic!("{other:?}"),
+    };
+    let found = logins("https://gist.github.com/new");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].key, "web/GitHub");
+    assert_eq!(found[0].username.as_deref(), Some("leo"));
+    assert!(found[0].password && found[0].totp && found[0].agents);
+    assert!(logins("https://github.com.evil.example/").is_empty());
+    let fill = |url: &str| {
+        d.handle(Request::Get {
+            vault_path: path.clone(),
+            key: "web/GitHub".into(),
+            field: Some("password".into()),
+            grant: None,
+            url: Some(url.into()),
+        })
+        .map(|(_, s)| s.unwrap().as_slice().to_vec())
+    };
+    assert_eq!(fill("https://github.com/login").unwrap(), b"hunter2");
+    assert_eq!(
+        fill("https://evil.example/").unwrap_err().code,
+        ErrorCode::Declined
+    );
+    // Pointing the login at another site by editing the file breaks its
+    // signature: it is neither offered nor filled there.
+    let mut raw = std::fs::read_to_string(&path).unwrap();
+    raw = raw.replace("https://github.com", "https://evil.example");
+    std::fs::write(&path, raw).unwrap();
+    assert!(logins("https://evil.example/").is_empty());
+    assert_eq!(
+        fill("https://evil.example/").unwrap_err().code,
+        ErrorCode::Declined
+    );
 }
 
 #[test]
