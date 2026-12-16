@@ -80,6 +80,7 @@ Set up agentpass (https://github.com/traumventures/agentpass) for me and show me
 | `name [NEW] [--scope shared\|private] [--owner O]…` · `passkey add [--owner O]\|list\|remove` | Vault name and owners (scope and owners need a passkey in the browser) · a second security key or a co-owner's passkey (confirmed with an enrolled passkey) |
 | `verify [--accept [KEY…]]` | Check that keys, scope, owners and every item's type, URL, user name and access are signed with the vault key; `--accept` takes over what was changed by hand (passkey in the browser) |
 | `recovery add\|list\|remove` · `unlock --paper-key` | Paper keys against lock-out (adding and removing need a passkey in the browser) · unlock with one (24 h) |
+| `import --from bitwarden\|1password\|chrome\|keepass FILE.csv [--dry-run] [--agents use\|none] [--yes]` | Import another password manager's CSV export: shows a preview (names, URLs, user names, never values), asks, then stores logins, notes and cards without unlocking. Rows already in the vault (same URL and user name; a note or card of the same name) are left out, taken names get `-2`. Cards stay closed to agents |
 | `export --keepass FILE.kdbx` | Emergency export of everything into a KeePass file with its own password (terminal only, confirmed with a passkey) |
 | `skill` · `init-skill` | Print · install the agent skill (Claude Code, Codex, Cursor, Copilot, Gemini CLI, OpenCode) |
 
@@ -95,6 +96,7 @@ Writing needs no unlock: values are sealed to the vault's public key. `generate`
 
 - Each item has a type (`secret`, `login`, `card`, `note`, `totp`) and fields: `value` for a secret, `password` for a login, `number`/`cvc` for a card, … `set --field` and `get --field` reach any field; without it they use the item's main field. Name, URL, user name, labels and description are plain text on purpose (people and agents see what exists without unlocking); only field values are encrypted.
 - `agents = "none"` (default for cards) keeps an item away from agents: `get --reveal` hands it out only after a person confirmed it with a passkey in the browser (valid five minutes). The access is sealed into every value (see Security), so editing the file does not open an item.
+- Keys and owners: register a second security key per person as a spare (`passkey add --owner leonard`, confirmed with a passkey already enrolled). A shared vault (`name --scope shared --owner leonard --owner philipp`) opens with any owner's keys; a private one has exactly one owner, so a co-owner's key is refused there. Passkeys of someone who is not an owner are refused; owners and scope are signed with the vault key (see Security).
 
 ```toml
 version = 2

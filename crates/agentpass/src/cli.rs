@@ -312,6 +312,28 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
+
+    /// Import the CSV export of another password manager. Shows what it
+    /// adds and asks before writing; rows already in the vault (same URL
+    /// and user name, or a note or card of the same name) are left out.
+    Import {
+        /// Where the file comes from.
+        #[arg(long, value_name = "MANAGER")]
+        from: crate::import::Source,
+        /// The CSV file.
+        #[arg(value_name = "CSV")]
+        csv: PathBuf,
+        /// Only show what would be imported.
+        #[arg(long)]
+        dry_run: bool,
+        /// Whether agents may use the imported logins and notes: use or none
+        /// (default: use). Cards are always none.
+        #[arg(long, value_name = "ACCESS")]
+        agents: Option<vault::AgentAccess>,
+        /// Import without asking (needed when not at a terminal).
+        #[arg(long)]
+        yes: bool,
+    },
     /// Print the agent skill (SKILL.md) that teaches coding agents to use
     /// agentpass safely.
     Skill,
@@ -931,6 +953,16 @@ fn run(cli: Cli) -> Result<i32> {
         Command::Export { keepass, force } => {
             let v = locate(vault_arg)?;
             export_keepass(&v, &keepass, force)
+        }
+        Command::Import {
+            from,
+            csv,
+            dry_run,
+            agents,
+            yes,
+        } => {
+            let v = locate(vault_arg)?;
+            import_csv(&v, from, &csv, dry_run, agents, yes)
         }
         Command::Generate {
             key,
@@ -1767,6 +1799,121 @@ fn unlock_with_paper_key(v: &Vault) -> Result<i32> {
 /// KeePass names of the standard fields; other fields keep their own name
 /// unless it collides with one of these.
 const KEEPASS_RESERVED: [&str; 6] = ["Title", "UserName", "Password", "URL", "Notes", "otp"];
+
+fn import_csv(
+    v: &Vault,
+    from: crate::import::Source,
+    file: &Path,
+    dry_run: bool,
+    agents: Option<vault::AgentAccess>,
+    yes: bool,
+) -> Result<i32> {
+    let input = std::fs::File::open(file)
+        .map_err(|e| exit(EXIT_USAGE, format!("{}: {e}", file.display())))?;
+    let entries =
+        crate::import::parse(from, input).map_err(|e| exit(EXIT_USAGE, format!("{e:#}")))?;
+    let plan = crate::import::plan(&v.file.secrets, entries);
+    crate::import::check(&plan)?;
+    for e in &plan.new {
+        let names: Vec<&str> = e.fields.iter().map(|(n, _)| *n).collect();
+        println!(
+            "+ {}\t{}\t{}\t{}\t{}",
+            e.key,
+            e.kind.as_str(),
+            e.url.as_deref().unwrap_or("-"),
+            e.username.as_deref().unwrap_or("-"),
+            names.join(",")
+        );
+    }
+    for (e, existing) in &plan.duplicates {
+        println!("= {}\talready in the vault as {existing}", e.key);
+    }
+    eprintln!(
+        "{} new, {} already there (from {} into vault {})",
+        plan.new.len(),
+        plan.duplicates.len(),
+        from.label(),
+        v.name()
+    );
+    if dry_run || plan.new.is_empty() {
+        return Ok(EXIT_OK);
+    }
+    let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    if !yes {
+        if !interactive {
+            return Err(exit(EXIT_USAGE, "pass --yes to import without a terminal"));
+        }
+        if !dialoguer::Confirm::new()
+            .with_prompt(format!("Import {} items?", plan.new.len()))
+            .default(true)
+            .interact()?
+        {
+            return Ok(EXIT_ERROR);
+        }
+    }
+    let _guard = vault::lock_for_update(&v.path)?;
+    let mut v = Vault::load(&v.path)?;
+    // Someone may have added an item since the preview.
+    let plan = crate::import::Plan {
+        new: plan
+            .new
+            .into_iter()
+            .filter(|e| !v.file.secrets.contains_key(&e.key))
+            .collect(),
+        duplicates: Vec::new(),
+    };
+    let mut closed = Vec::new();
+    for e in &plan.new {
+        let access = match e.kind {
+            vault::ItemType::Card => vault::AgentAccess::None,
+            _ => agents.unwrap_or(vault::AgentAccess::Use),
+        };
+        v.set_meta(
+            &e.key,
+            vault::ItemMeta {
+                kind: Some(e.kind),
+                description: Some(format!("Imported from {}", from.label())),
+                url: e.url.clone(),
+                username: e.username.clone(),
+                labels: Some(e.labels.clone()),
+                agents: Some(access),
+            },
+        )?;
+        for (field, value) in &e.fields {
+            v.set_field(&e.key, field, value.as_bytes())?;
+        }
+        if access == vault::AgentAccess::None {
+            closed.push(e.key.clone());
+        }
+    }
+    v.save()?;
+    drop(_guard);
+    settle_if_unlocked(&v.path);
+    eprintln!("Imported {} items into vault {}.", plan.new.len(), v.name());
+    // Items closed to agents are signed only once a person accepts them
+    // (nothing proves the key was not missing when they were written).
+    if !closed.is_empty() {
+        if interactive {
+            let client = Client::connect_or_spawn()?;
+            confirm_in_browser(
+                &client,
+                &v,
+                ConfirmAction::AcceptItems { keys: closed },
+                "accept the imported items",
+            )?;
+        } else {
+            eprintln!(
+                "{} items closed to agents are unverified until a person runs `agentpass verify --accept`",
+                closed.len()
+            );
+        }
+    }
+    eprintln!(
+        "{} holds every password in plain text: delete it now (and empty the trash).",
+        file.display()
+    );
+    Ok(EXIT_OK)
+}
 
 /// Writes every item into a new KDBX 4 file protected by a password the
 /// person types twice.

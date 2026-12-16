@@ -77,7 +77,7 @@ agentpass meta github --type login --url https://github.com --username ops@examp
 
 Items marked `agents = "none"` (cards by default) answer exit 1 to you: they are for the user only. Don't work around it; editing the vault file does not open them. Paper keys (`recovery`), `unlock --paper-key` and `export --keepass` are for the user at a terminal; never run them yourself.
 
-Only with confirmation: whatever gives agents more needs the user to confirm it with a passkey in the browser: `meta --agents use` (or a `--type` that opens an item), `name --scope/--owner`, `passkey add|remove`, `verify --accept`, `meta --url/--username/--type` on a stored item, `recovery add|remove`, `get --reveal` of a closed item, `export --keepass`. These commands block until the confirmation is done, so don't run them yourself: tell the user the exact command to run in their terminal and what it changes. If the user declines, accept it. Restricting (`meta --agents none`) works directly.
+Only with confirmation: whatever gives agents more needs the user to confirm it with a passkey in the browser: `meta --agents use` (or a `--type` that opens an item), `name --scope/--owner`, `passkey add|remove`, `verify --accept`, `meta --url/--username/--type` on a stored item, `recovery add|remove`, `get --reveal` of a closed item, `export --keepass`. These commands block until the confirmation is done, so don't run them yourself: tell the user the exact command to run in their terminal and what it changes. If the user declines, accept it. Restricting (`meta --agents none`) works directly. Importing another password manager (`import --from …`) is the user's job: their CSV export holds every password in plain text, so never read or open it.
 
 ## Renaming, moving and deleting
 

@@ -5,6 +5,7 @@
 pub mod cli;
 pub mod crypto;
 pub mod daemon;
+pub mod import;
 pub mod ipc;
 pub mod secmem;
 pub mod skill;
