@@ -298,8 +298,8 @@ enum Command {
     },
     /// Check that the vault's keys, scope, owners and every item's type,
     /// URL, user name and agent access are signed with the vault key (they
-    /// are plain text in the file). Needs the vault unlocked. Unverified
-    /// items stay closed to agents.
+    /// are plain text in the file). Needs the vault unlocked (`--accept`
+    /// does not). Unverified items stay closed to agents.
     Verify {
         /// Accept what is unverified now, confirmed with a passkey: the
         /// vault's keys and owners, and the named items (all unverified ones
@@ -923,12 +923,39 @@ fn run(cli: Cli) -> Result<i32> {
         Command::Verify { accept, keys } => {
             let v = locate(vault_arg)?;
             let client = Client::connect_or_spawn()?;
+            let answer = client.request(&Request::Verify {
+                vault_path: v.path.clone(),
+            });
+            // The passkey of each confirmation opens the vault key by itself,
+            // so accepting needs no unlock; only the listing does.
+            if accept
+                && answer.as_ref().is_err_and(|e| {
+                    e.downcast_ref::<DaemonError>()
+                        .is_some_and(|d| d.code == ErrorCode::Locked)
+                })
+            {
+                eprintln!(
+                    "Vault {} is locked, so nothing is listed; accepting it as it is now",
+                    v.name()
+                );
+                confirm_in_browser(
+                    &client,
+                    &v,
+                    ConfirmAction::AcceptVault,
+                    "accept who can open the vault",
+                )?;
+                confirm_in_browser(
+                    &client,
+                    &v,
+                    ConfirmAction::AcceptItems { keys },
+                    "accept the items as listed",
+                )?;
+                return Ok(EXIT_OK);
+            }
             let Response::Verified {
                 vault_signed,
                 unverified,
-            } = client.request(&Request::Verify {
-                vault_path: v.path.clone(),
-            })?
+            } = answer?
             else {
                 bail!("unexpected daemon response");
             };

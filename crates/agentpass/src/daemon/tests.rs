@@ -779,9 +779,10 @@ fn edits_by_hand_wait_for_a_person_to_accept_them() {
     d.lock_all("test");
     assert!(unlock_paper(&d, &path, &stranger).is_err());
 
-    unlock(&d, &path, &prf, 900).unwrap();
+    // Accepting needs no unlock: the passkey of the confirmation opens the key.
     confirm(&d, &path, &prf, ConfirmAction::AcceptVault).unwrap();
     confirm(&d, &path, &prf, ConfirmAction::AcceptItems { keys: vec![] }).unwrap();
+    unlock(&d, &path, &prf, 900).unwrap();
     assert_eq!(verify(&d, &path), (true, vec![]));
 }
 
