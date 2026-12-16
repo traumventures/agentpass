@@ -3,6 +3,13 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # Builds an existing tag again (e.g. when the macOS runners were not
+  # available) and adds its archives to that tag's release.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag, e.g. v0.6.0"
+        required: true
 
 permissions:
   contents: write
@@ -15,11 +22,15 @@ jobs:
         include:
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest }
           - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
-          - { target: x86_64-apple-darwin, os: macos-latest }
-          - { target: aarch64-apple-darwin, os: macos-latest }
+          # macos-latest (arm64) is often not acquired for lack of capacity;
+          # the Intel runner cross-builds arm64 with the same Xcode.
+          - { target: x86_64-apple-darwin, os: macos-15-intel }
+          - { target: aarch64-apple-darwin, os: macos-15-intel }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -38,6 +49,7 @@ jobs:
           shasum -a 256 "$dir.tar.gz" > "$dir.tar.gz.sha256"
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
           files: |
             agentpass-*.tar.gz
             agentpass-*.tar.gz.sha256
