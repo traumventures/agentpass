@@ -118,6 +118,10 @@ enum Command {
         /// Replace an existing secret with this name.
         #[arg(long)]
         force: bool,
+        /// Store into this field of the item instead of its main field
+        /// (e.g. `--field api_key` on a login).
+        #[arg(long)]
+        field: Option<String>,
         /// Environment variable for COMMAND (default: the last part of KEY).
         #[arg(short = 'e', long = "env", value_name = "NAME", requires = "command")]
         env: Option<String>,
@@ -136,6 +140,10 @@ enum Command {
         /// Replace an existing secret with this name.
         #[arg(long)]
         force: bool,
+        /// Store into this field of the item instead of its main field
+        /// (e.g. `--field api_key` on a login).
+        #[arg(long)]
+        field: Option<String>,
         /// Keep a trailing newline.
         #[arg(long)]
         keep_newline: bool,
@@ -177,6 +185,10 @@ enum Command {
         /// Open the link in the default browser.
         #[arg(long)]
         open: bool,
+        /// Unlock with a paper key (see `agentpass recovery add`) instead of a
+        /// passkey, for 24 hours. Reads it from the terminal or stdin.
+        #[arg(long, conflicts_with_all = ["open", "suggest", "force"])]
+        paper_key: bool,
         /// Request a new unlock even if the vault is already unlocked.
         #[arg(long)]
         force: bool,
@@ -199,6 +211,13 @@ enum Command {
         /// Allow printing to a terminal.
         #[arg(long)]
         reveal: bool,
+        /// Read this field of the item instead of its main field.
+        #[arg(long)]
+        field: Option<String>,
+        /// Print the current one-time code from the item's `totp` field
+        /// (or --field), which holds a base32 secret or an otpauth:// URI.
+        #[arg(long, conflicts_with = "reveal")]
+        totp: bool,
     },
     /// Run a command with secrets in its environment.
     #[command(arg_required_else_help = true)]
@@ -224,10 +243,58 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Show the vault's name, or rename it.
+    /// Show the vault's name, or rename it and set its scope and owners.
     Name {
         /// New name (1 to 64 characters).
         new_name: Option<String>,
+        /// shared (a team vault) or private (one person's business logins).
+        #[arg(long)]
+        scope: Option<vault::Scope>,
+        /// Owner, e.g. a handle (repeatable); replaces the owners.
+        #[arg(long = "owner", value_name = "OWNER")]
+        owners: Vec<String>,
+    },
+    /// Change an item's type, URL, username, labels, agent access or
+    /// description without touching its values. Works while locked and
+    /// creates the item if it does not exist yet.
+    Meta {
+        /// Item name, with folders if any.
+        key: String,
+        /// secret, login, card, note or totp.
+        #[arg(long = "type", value_name = "TYPE")]
+        kind: Option<vault::ItemType>,
+        /// Website or service URL ("" clears it).
+        #[arg(long)]
+        url: Option<String>,
+        /// User name or e-mail of a login ("" clears it).
+        #[arg(long)]
+        username: Option<String>,
+        /// Label (repeatable); replaces all labels.
+        #[arg(long = "label", value_name = "LABEL")]
+        labels: Vec<String>,
+        /// Remove all labels.
+        #[arg(long, conflicts_with = "labels")]
+        clear_labels: bool,
+        /// Whether agents may read the values: use or none (default: use,
+        /// none for cards). A rule of the daemon, not encryption.
+        #[arg(long, value_name = "ACCESS")]
+        agents: Option<vault::AgentAccess>,
+        #[arg(short, long)]
+        description: Option<String>,
+    },
+    /// Manage paper keys: printed keys that unlock the vault without a
+    /// passkey, so a lost passkey does not lock you out.
+    #[command(subcommand)]
+    Recovery(RecoveryCommand),
+    /// Emergency export of every item into a password-protected KeePass
+    /// file (KDBX 4). Asks for a new password; for a person at a terminal.
+    Export {
+        /// Target file (.kdbx).
+        #[arg(long, value_name = "FILE")]
+        keepass: PathBuf,
+        /// Overwrite FILE if it exists.
+        #[arg(long)]
+        force: bool,
     },
     /// Print the agent skill (SKILL.md) that teaches coding agents to use
     /// agentpass safely.
@@ -273,10 +340,27 @@ enum PasskeyCommand {
     #[command(alias = "ls")]
     List,
     /// Remove a passkey by label or credential id (vault must be unlocked).
+    /// Rotates the vault key so the removed passkey cannot unlock it again.
     #[command(alias = "rm")]
     Remove { passkey: String },
 }
 
+#[derive(Subcommand)]
+enum RecoveryCommand {
+    /// Create a paper key (vault must be unlocked). It is shown once on the
+    /// terminal to write down; the vault stores only its public half.
+    Add {
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// List paper keys.
+    #[command(alias = "ls")]
+    List,
+    /// Remove a paper key by label (vault must be unlocked). Rotates the
+    /// vault key so the removed paper key cannot unlock it again.
+    #[command(alias = "rm")]
+    Remove { label: String },
+}
 #[derive(Args)]
 struct BrowserArgs {
     /// Open the link in the default browser.
@@ -322,30 +406,58 @@ fn valid_env_name(name: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// Stores `value` under `key` (load, change and save under the vault lock).
-/// Returns the entry it replaced, if any.
+/// What [`store_secret`] replaced.
+struct Stored {
+    /// The item as it was before, if it existed.
+    item: Option<vault::Item>,
+    /// Whether the field already had a value.
+    replaced: bool,
+}
+
+/// Stores `value` in `field` of `key` (default: the item's main field),
+/// loading, changing and saving under the vault lock.
 fn store_secret(
     v: &Vault,
     key: &str,
+    field: Option<&str>,
     value: &[u8],
     description: Option<String>,
     force: bool,
-) -> Result<Option<vault::SecretEntry>> {
+) -> Result<Stored> {
     vault::validate_key_name(key).map_err(|e| exit(EXIT_USAGE, e.to_string()))?;
+    if let Some(f) = field {
+        vault::validate_field_name(f).map_err(|e| exit(EXIT_USAGE, e.to_string()))?;
+    }
     let _guard = vault::lock_for_update(&v.path)?;
     let mut v = Vault::load(&v.path)?;
-    let previous = v.file.secrets.get(key).cloned();
-    if previous.is_some() && !force {
+    let item = v.file.secrets.get(key).cloned();
+    let replaced = item
+        .as_ref()
+        .is_some_and(|i| i.fields.contains_key(field.unwrap_or(i.main_field())));
+    if replaced && !force {
         return Err(exit(
             EXIT_USAGE,
-            format!("{key} already exists; pass --force to replace it"),
+            format!("{key} already has a value; pass --force to replace it"),
         ));
     }
-    v.set_secret(key, value, description)?;
+    match field {
+        None => v.set_secret(key, value, description)?,
+        Some(f) => {
+            v.set_field(key, f, value)?;
+            if let Some(d) = description {
+                v.set_meta(
+                    key,
+                    vault::ItemMeta {
+                        description: Some(d),
+                        ..Default::default()
+                    },
+                )?;
+            }
+        }
+    }
     v.save()?;
-    Ok(previous)
+    Ok(Stored { item, replaced })
 }
-
 /// Keys inside folder `folder` (with or without a trailing `/`).
 fn folder_keys(v: &Vault, folder: &str) -> Vec<String> {
     let prefix = format!("{}/", folder.trim_end_matches('/'));
@@ -400,12 +512,12 @@ fn plan_moves(v: &Vault, from: &str, to: &str) -> Result<Vec<(String, String)>> 
     }
     Ok(renames)
 }
-/// Undoes [`store_secret`]: puts back the replaced entry or removes the new one.
-fn restore_secret(v: &Vault, key: &str, previous: Option<vault::SecretEntry>) -> Result<()> {
+/// Undoes [`store_secret`]: puts back the replaced item or removes the new one.
+fn restore_secret(v: &Vault, key: &str, previous: Option<vault::Item>) -> Result<()> {
     let _guard = vault::lock_for_update(&v.path)?;
     let mut v = Vault::load(&v.path)?;
     match previous {
-        Some(entry) => v.file.secrets.insert(key.to_owned(), entry),
+        Some(item) => v.file.secrets.insert(key.to_owned(), item),
         None => v.file.secrets.remove(key),
     };
     v.save()
@@ -536,41 +648,89 @@ fn run(cli: Cli) -> Result<i32> {
             Ok(EXIT_OK)
         }
         Command::Passkey(PasskeyCommand::Remove { passkey }) => {
-            let mut v = locate(vault_arg)?;
-            if unlocked_status(&v).is_none() {
-                return Err(locked(&v));
-            }
-            let matches: Vec<usize> = v
-                .file
-                .passkeys
-                .iter()
-                .enumerate()
-                .filter(|(_, p)| {
-                    p.label == passkey
-                        || p.credential_id == passkey
-                        || p.credential_id.starts_with(&passkey) && passkey.len() >= 8
-                })
-                .map(|(i, _)| i)
-                .collect();
-            match matches.as_slice() {
-                [] => Err(exit(
-                    EXIT_NOT_FOUND,
-                    format!("no passkey matches {passkey:?}"),
-                )),
-                [_] if v.file.passkeys.len() == 1 => {
-                    bail!("refusing to remove the only passkey; add another one first")
+            let v = locate(vault_arg)?;
+            let client = Client::existing().ok_or_else(|| locked(&v))?;
+            client.request(&Request::RemoveKey {
+                vault_path: v.path.clone(),
+                passkey: Some(passkey.clone()),
+                recovery: None,
+            })?;
+            eprintln!(
+                        "Removed passkey {passkey:?} and rotated the vault key. Older copies of the vault file (backups, git history) still open with it."
+                    );
+            Ok(EXIT_OK)
+        }
+        Command::Recovery(RecoveryCommand::Add { label }) => {
+            let v = locate(vault_arg)?;
+            add_paper_key(&v, label)
+        }
+        Command::Recovery(RecoveryCommand::List) => {
+            let v = locate(vault_arg)?;
+            for r in &v.file.recovery {
+                match &r.created {
+                    Some(c) => println!("{}\tadded {c}", r.label),
+                    None => println!("{}", r.label),
                 }
-                [i] => {
-                    let removed = v.file.passkeys.remove(*i);
-                    v.save()?;
-                    eprintln!("Removed passkey \"{}\"", removed.label);
-                    Ok(EXIT_OK)
-                }
-                _ => Err(exit(
-                    EXIT_USAGE,
-                    format!("{passkey:?} matches several passkeys; use the credential id"),
-                )),
             }
+            Ok(EXIT_OK)
+        }
+        Command::Recovery(RecoveryCommand::Remove { label }) => {
+            let v = locate(vault_arg)?;
+            let client = Client::existing().ok_or_else(|| locked(&v))?;
+            client.request(&Request::RemoveKey {
+                vault_path: v.path.clone(),
+                passkey: None,
+                recovery: Some(label.clone()),
+            })?;
+            eprintln!("Removed paper key {label:?} and rotated the vault key.");
+            Ok(EXIT_OK)
+        }
+        Command::Meta {
+            key,
+            kind,
+            url,
+            username,
+            labels,
+            clear_labels,
+            agents,
+            description,
+        } => {
+            vault::validate_key_name(&key).map_err(|e| exit(EXIT_USAGE, e.to_string()))?;
+            let meta = vault::ItemMeta {
+                kind,
+                description,
+                url,
+                username,
+                labels: if clear_labels {
+                    Some(Vec::new())
+                } else {
+                    (!labels.is_empty()).then_some(labels)
+                },
+                agents,
+            };
+            if meta.is_empty() {
+                return Err(exit(
+                            EXIT_USAGE,
+                            "nothing to change; pass --type, --url, --username, --label, --agents or --description",
+                        ));
+            }
+            let path = vault::locate(vault_arg)?;
+            let _guard = vault::lock_for_update(&path)?;
+            let mut v = Vault::load(&path)?;
+            let created = !v.file.secrets.contains_key(&key);
+            v.set_meta(&key, meta)
+                .map_err(|e| exit(EXIT_USAGE, format!("{e:#}")))?;
+            v.save()?;
+            eprintln!(
+                "{} {key} in vault {}",
+                if created { "Created" } else { "Updated" },
+                v.name()
+            );
+            Ok(EXIT_OK)
+        }
+        Command::Export { keepass, force } => {
+            let v = locate(vault_arg)?;
+            export_keepass(&v, &keepass, force)
         }
         Command::Generate {
             key,
@@ -580,6 +740,7 @@ fn run(cli: Cli) -> Result<i32> {
             force,
             env,
             command,
+            field,
         } => {
             if length == 0 {
                 return Err(exit(EXIT_USAGE, "--length must be at least 1"));
@@ -594,8 +755,15 @@ fn run(cli: Cli) -> Result<i32> {
             let v = locate(vault_arg)?;
             let _ = secmem::deny_same_user_inspection();
             let value = crate::crypto::random_secret(length, charset.alphabet())?;
-            let previous = store_secret(&v, &key, value.as_slice(), description, force)?;
-            let what = if previous.is_some() {
+            let previous = store_secret(
+                &v,
+                &key,
+                field.as_deref(),
+                value.as_slice(),
+                description,
+                force,
+            )?;
+            let what = if previous.replaced {
                 "Replaced"
             } else {
                 "Stored"
@@ -624,7 +792,7 @@ fn run(cli: Cli) -> Result<i32> {
                     Ok(EXIT_OK)
                 }
                 other => {
-                    restore_secret(&v, &key, previous)?;
+                    restore_secret(&v, &key, previous.item)?;
                     eprintln!(
                         "agentpass: {:?} failed; {key} was left as it was",
                         command[0]
@@ -641,6 +809,7 @@ fn run(cli: Cli) -> Result<i32> {
             description,
             force,
             keep_newline,
+            field,
         } => {
             let stdin = std::io::stdin();
             if stdin.is_terminal() {
@@ -670,10 +839,17 @@ fn run(cli: Cli) -> Result<i32> {
                     "the value on stdin is empty; nothing stored",
                 ));
             }
-            let previous = store_secret(&v, &key, value.as_slice(), description, force)?;
+            let previous = store_secret(
+                &v,
+                &key,
+                field.as_deref(),
+                value.as_slice(),
+                description,
+                force,
+            )?;
             eprintln!(
                 "{} {key} ({} bytes) in vault {}",
-                if previous.is_some() {
+                if previous.replaced {
                     "Replaced"
                 } else {
                     "Stored"
@@ -777,15 +953,34 @@ fn run(cli: Cli) -> Result<i32> {
                     .file
                     .secrets
                     .iter()
-                    .map(|(k, s)| serde_json::json!({"key": k, "description": s.description}))
+                    .map(|(k, s)| {
+                        serde_json::json!({
+                            "key": k,
+                            "type": s.kind.as_str(),
+                            "description": s.description,
+                            "url": s.url,
+                            "username": s.username,
+                            "labels": s.labels,
+                            "agents": s.agent_access().as_str(),
+                            "fields": s.fields.keys().collect::<Vec<_>>(),
+                        })
+                    })
                     .collect();
                 println!("{}", serde_json::to_string_pretty(&list)?);
             } else {
                 let width = v.file.secrets.keys().map(|k| k.len()).max().unwrap_or(0);
                 for (k, s) in &v.file.secrets {
-                    match &s.description {
-                        Some(d) => println!("{k:width$}  {d}"),
-                        None => println!("{k}"),
+                    let mut parts = Vec::new();
+                    if s.kind != vault::ItemType::Secret {
+                        parts.push(format!("[{}]", s.kind.as_str()));
+                    }
+                    parts.extend(s.username.iter().cloned());
+                    parts.extend(s.url.iter().cloned());
+                    parts.extend(s.description.iter().cloned());
+                    if parts.is_empty() {
+                        println!("{k}");
+                    } else {
+                        println!("{k:width$}  {}", parts.join("  "));
                     }
                 }
             }
@@ -795,8 +990,12 @@ fn run(cli: Cli) -> Result<i32> {
             suggest,
             open,
             force,
+            paper_key,
         } => {
             let v = locate(vault_arg)?;
+            if paper_key {
+                return unlock_with_paper_key(&v);
+            }
             // Validated for older callers, but the page always preselects 24h.
             match suggest.as_deref().map(str::trim) {
                 None => {}
@@ -877,23 +1076,41 @@ fn run(cli: Cli) -> Result<i32> {
                 std::thread::sleep(Duration::from_millis(250));
             }
         }
-        Command::Get { key, reveal } => {
+        Command::Get {
+            key,
+            reveal,
+            field,
+            totp,
+        } => {
             let stdout = std::io::stdout();
             let tty = stdout.is_terminal();
-            if tty && !reveal {
+            if tty && !reveal && !totp {
                 return Err(exit(
-                    EXIT_USAGE,
-                    "refusing to print a secret to a terminal; pipe it into a command, use `agentpass run`, or pass --reveal",
-                ));
+                            EXIT_USAGE,
+                            "refusing to print a secret to a terminal; pipe it into a command, use `agentpass run`, or pass --reveal",
+                        ));
             }
             let v = locate(vault_arg)?;
             secmem::harden_client();
             let client = Client::existing().ok_or_else(|| locked(&v))?;
-            let value = client.get_secret(&v.path, &key)?;
+            let field = match (field.as_deref(), totp) {
+                (None, true) => Some("totp"),
+                (f, _) => f,
+            };
+            // Items closed to agents open only for a person at a terminal.
+            let interactive = tty && std::io::stdin().is_terminal();
+            let value = client.get_field(&v.path, &key, field, interactive)?;
             let mut out = stdout.lock();
-            out.write_all(value.as_slice())?;
-            if tty {
-                out.write_all(b"\n")?;
+            if totp {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_secs();
+                writeln!(out, "{}", totp_code(value.as_slice(), now)?)?;
+            } else {
+                out.write_all(value.as_slice())?;
+                if tty {
+                    out.write_all(b"\n")?;
+                }
             }
             out.flush()?;
             Ok(EXIT_OK)
@@ -1000,6 +1217,10 @@ fn run(cli: Cli) -> Result<i32> {
                         "expires_in_secs": s.as_ref().and_then(|s| s.expires_in_secs),
                         "secrets": v.file.secrets.len(),
                         "passkeys": v.file.passkeys.len(),
+                        "paper_keys": v.file.recovery.len(),
+                        "format_version": v.file.version,
+                        "scope": v.file.scope.map(|s| s.as_str()),
+                        "owners": v.file.owners,
                     }))?
                 );
             } else {
@@ -1013,17 +1234,46 @@ fn run(cli: Cli) -> Result<i32> {
             }
             Ok(if s.is_some() { EXIT_OK } else { EXIT_LOCKED })
         }
-        Command::Name { new_name } => {
-            let mut v = locate(vault_arg)?;
-            match new_name {
-                None => println!("{}", v.name()),
-                Some(n) => {
-                    v.file.name = vault::validate_vault_name(&n)
-                        .map_err(|e| exit(EXIT_USAGE, e.to_string()))?;
-                    v.save()?;
-                    eprintln!("Renamed vault to \"{}\"", v.file.name);
-                }
+        Command::Name {
+            new_name,
+            scope,
+            owners,
+        } => {
+            let path = vault::locate(vault_arg)?;
+            if new_name.is_none() && scope.is_none() && owners.is_empty() {
+                println!("{}", Vault::load(&path)?.name());
+                return Ok(EXIT_OK);
             }
+            let _guard = vault::lock_for_update(&path)?;
+            let mut v = Vault::load(&path)?;
+            if let Some(n) = new_name {
+                v.file.name =
+                    vault::validate_vault_name(&n).map_err(|e| exit(EXIT_USAGE, e.to_string()))?;
+                eprintln!("Renamed vault to \"{}\"", v.file.name);
+            }
+            if let Some(s) = scope {
+                v.file.scope = Some(s);
+                eprintln!("Scope: {}", s.as_str());
+            }
+            if !owners.is_empty() {
+                let owners: Vec<String> = owners
+                    .iter()
+                    .map(|o| o.trim().to_owned())
+                    .filter(|o| !o.is_empty())
+                    .collect();
+                if owners
+                    .iter()
+                    .any(|o| o.chars().count() > 64 || o.chars().any(char::is_control))
+                {
+                    return Err(exit(
+                        EXIT_USAGE,
+                        "owners: at most 64 printable characters each",
+                    ));
+                }
+                eprintln!("Owners: {}", owners.join(", "));
+                v.file.owners = owners;
+            }
+            v.save()?;
             Ok(EXIT_OK)
         }
         Command::Skill => {
@@ -1184,5 +1434,323 @@ fn wait_flow(client: &Client, flow_id: &str, timeout: Duration) -> Result<Option
             return Err(exit(EXIT_TIMEOUT, "timed out waiting for the browser"));
         }
         std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// Creates a paper key, shows it once on the terminal and stores only its
+/// public half once the person confirms they wrote it down.
+fn add_paper_key(v: &Vault, label: Option<String>) -> Result<i32> {
+    use age::secrecy::ExposeSecret;
+    if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
+        return Err(exit(
+            EXIT_USAGE,
+            "a paper key is shown once on the terminal; run this yourself, not from a script or an agent",
+        ));
+    }
+    let client = Client::existing().ok_or_else(|| locked(v))?;
+    if status_of(&client, v)?.is_none() {
+        return Err(locked(v));
+    }
+    let label = label.unwrap_or_else(|| format!("paper key {}", v.file.recovery.len() + 1));
+    let identity = age::x25519::Identity::generate();
+    let recipient = identity.to_public().to_string();
+    {
+        // Straight to the terminal: stdout and stderr may be captured.
+        let mut tty = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/tty")
+            .context("opening the terminal")?;
+        writeln!(
+            tty,
+            "\nPaper key \"{label}\" for vault {}:\n\n    {}\n\n\
+             Write it down or print it and keep it offline. On its own it unlocks the vault:\n    \
+             agentpass unlock --paper-key\n\
+             It is stored nowhere and shown only now; clear the terminal afterwards.\n",
+            v.name(),
+            identity.to_string().expose_secret()
+        )?;
+    }
+    drop(identity);
+    let confirmed = dialoguer::Confirm::new()
+        .with_prompt("Written down?")
+        .default(false)
+        .interact()?;
+    if !confirmed {
+        eprintln!("Nothing stored; that paper key is discarded.");
+        return Ok(EXIT_ERROR);
+    }
+    client.request(&Request::AddRecovery {
+        vault_path: v.path.clone(),
+        label: label.clone(),
+        recipient,
+    })?;
+    eprintln!(
+        "Added paper key \"{label}\". Try it once: `agentpass lock && agentpass unlock --paper-key`."
+    );
+    Ok(EXIT_OK)
+}
+
+/// `agentpass unlock --paper-key`: unlocks for 24 hours without a passkey.
+fn unlock_with_paper_key(v: &Vault) -> Result<i32> {
+    let stdin = std::io::stdin();
+    let typed;
+    let piped;
+    let raw: &[u8] = if stdin.is_terminal() {
+        typed = zeroize::Zeroizing::new(
+            dialoguer::Password::new()
+                .with_prompt(format!("Paper key for vault {}", v.name()))
+                .interact()?,
+        );
+        typed.as_bytes()
+    } else {
+        piped = read_secret(&mut stdin.lock())?;
+        piped.as_slice()
+    };
+    let paper_key = raw.trim_ascii();
+    if paper_key.is_empty() {
+        return Err(exit(EXIT_USAGE, "no paper key given"));
+    }
+    let client = Client::connect_or_spawn()?;
+    client.unlock_recovery(&v.path, paper_key, 24 * 3600)?;
+    eprintln!("Vault {} is unlocked for 24h.", v.name());
+    Ok(EXIT_OK)
+}
+
+/// KeePass names of the standard fields; other fields keep their own name
+/// unless it collides with one of these.
+const KEEPASS_RESERVED: [&str; 6] = ["Title", "UserName", "Password", "URL", "Notes", "otp"];
+
+/// Writes every item into a new KDBX 4 file protected by a password the
+/// person types twice.
+fn export_keepass(v: &Vault, file: &Path, force: bool) -> Result<i32> {
+    use base64::Engine;
+    use keepass::db::fields;
+    use std::os::unix::fs::OpenOptionsExt;
+    if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
+        return Err(exit(
+            EXIT_USAGE,
+            "the export asks for a password; run it yourself at a terminal",
+        ));
+    }
+    if file.exists() && !force {
+        return Err(exit(
+            EXIT_USAGE,
+            format!("{} exists; pass --force to overwrite it", file.display()),
+        ));
+    }
+    secmem::harden_client();
+    let client = Client::existing().ok_or_else(|| locked(v))?;
+    if status_of(&client, v)?.is_none() {
+        return Err(locked(v));
+    }
+    let password = zeroize::Zeroizing::new(
+        dialoguer::Password::new()
+            .with_prompt("New password for the KeePass file")
+            .with_confirmation("Repeat it", "The passwords differ")
+            .interact()?,
+    );
+    if password.chars().count() < 12 {
+        return Err(exit(EXIT_USAGE, "use a password of at least 12 characters"));
+    }
+    let mut db = keepass::Database::new();
+    {
+        let mut root = db.root_mut();
+        root.name = v.name();
+        for (key, item) in &v.file.secrets {
+            let mut entry = root.add_entry();
+            entry.set_unprotected(fields::TITLE, key.as_str());
+            if let Some(u) = &item.username {
+                entry.set_unprotected(fields::USERNAME, u.as_str());
+            }
+            if let Some(u) = &item.url {
+                entry.set_unprotected(fields::URL, u.as_str());
+            }
+            entry.tags = item.labels.clone();
+            let mut notes = zeroize::Zeroizing::new(item.description.clone().unwrap_or_default());
+            for field in item.fields.keys() {
+                let value = client.get_field(&v.path, key, Some(field), true)?;
+                let text = zeroize::Zeroizing::new(match std::str::from_utf8(value.as_slice()) {
+                    Ok(s) => s.to_owned(),
+                    Err(_) => {
+                        notes.push_str(&format!("\n[{field} is base64-encoded binary]"));
+                        base64::engine::general_purpose::STANDARD.encode(value.as_slice())
+                    }
+                });
+                if field == item.main_field() && field != "note" && field != "totp" {
+                    entry.set_protected(fields::PASSWORD, text.as_str());
+                } else if field == "note" {
+                    if !notes.is_empty() {
+                        notes.push_str("\n\n");
+                    }
+                    notes.push_str(&text);
+                } else if field == "totp" {
+                    let uri = if text.starts_with("otpauth://") {
+                        text.to_string()
+                    } else {
+                        format!(
+                            "otpauth://totp/{}?secret={}",
+                            pct_encode(key),
+                            text.replace(' ', "")
+                        )
+                    };
+                    entry.set_protected(fields::OTP, uri);
+                } else if KEEPASS_RESERVED.contains(&field.as_str()) {
+                    entry.set_protected(format!("agentpass.{field}"), text.as_str());
+                } else {
+                    entry.set_protected(field.as_str(), text.as_str());
+                }
+            }
+            if !notes.is_empty() {
+                entry.set_protected(fields::NOTES, notes.as_str());
+            }
+        }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).mode(0o600);
+    if force {
+        options.create(true).truncate(true);
+    } else {
+        options.create_new(true);
+    }
+    let mut out = options
+        .open(file)
+        .with_context(|| format!("creating {}", file.display()))?;
+    let key = keepass::DatabaseKey::new().with_password(password.as_str());
+    if let Err(e) = db.save(&mut out, key) {
+        drop(out);
+        let _ = std::fs::remove_file(file);
+        bail!("writing {}: {e}", file.display());
+    }
+    out.sync_all()?;
+    eprintln!(
+        "Exported {} items of vault {} to {}. Keep the file offline and delete it when it is no longer needed.",
+        v.file.secrets.len(),
+        v.name(),
+        file.display()
+    );
+    Ok(EXIT_OK)
+}
+
+fn pct_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+/// The current RFC 6238 code for a TOTP secret: base32, or an
+/// `otpauth://totp/…?secret=…` URI (SHA1 only; `digits` and `period` honoured).
+fn totp_code(secret: &[u8], unix_secs: u64) -> Result<String> {
+    use hmac::{Hmac, Mac};
+    let text = std::str::from_utf8(secret)
+        .map_err(|_| anyhow::anyhow!("the TOTP field is not text"))?
+        .trim();
+    let (mut b32, mut digits, mut period) = (text, 6u32, 30u64);
+    if let Some(rest) = text.strip_prefix("otpauth://") {
+        let query = rest.split_once('?').map_or("", |(_, q)| q);
+        b32 = "";
+        for pair in query.split('&') {
+            let (k, val) = pair.split_once('=').unwrap_or((pair, ""));
+            match k {
+                "secret" => b32 = val,
+                "digits" => digits = val.parse().unwrap_or(0),
+                "period" => period = val.parse().unwrap_or(0),
+                "algorithm" if !val.eq_ignore_ascii_case("SHA1") => {
+                    bail!("TOTP algorithm {val} is not supported (only SHA1)")
+                }
+                _ => {}
+            }
+        }
+    }
+    if !(6..=10).contains(&digits) || period == 0 {
+        bail!("invalid TOTP parameters (digits 6 to 10, period above 0)");
+    }
+    let key = zeroize::Zeroizing::new(
+        base32_decode(&b32.replace("%3D", "="))
+            .ok_or_else(|| anyhow::anyhow!("the TOTP secret is not valid base32"))?,
+    );
+    let mut mac = Hmac::<sha1::Sha1>::new_from_slice(&key).expect("HMAC takes any key length");
+    mac.update(&(unix_secs / period).to_be_bytes());
+    let hash = mac.finalize().into_bytes();
+    let offset = usize::from(hash[19] & 0x0f);
+    let bin = u32::from_be_bytes([
+        hash[offset] & 0x7f,
+        hash[offset + 1],
+        hash[offset + 2],
+        hash[offset + 3],
+    ]);
+    let code = u64::from(bin) % 10u64.pow(digits);
+    Ok(format!("{code:0width$}", width = digits as usize))
+}
+
+/// RFC 4648 base32, case-insensitive; spaces, dashes and padding ignored.
+fn base32_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let (mut buf, mut bits) = (0u32, 0u32);
+    for c in s.bytes() {
+        let v = match c.to_ascii_uppercase() {
+            b' ' | b'-' | b'=' => continue,
+            c @ b'A'..=b'Z' => c - b'A',
+            c @ b'2'..=b'7' => c - b'2' + 26,
+            _ => return None,
+        };
+        buf = (buf << 5) | u32::from(v);
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+#[cfg(test)]
+mod totp_tests {
+    use super::*;
+
+    // RFC 6238 appendix B, SHA1 seed "12345678901234567890".
+    const SEED: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+
+    #[test]
+    fn rfc6238_vectors() {
+        let uri = format!("otpauth://totp/x?secret={SEED}&digits=8");
+        for (t, code) in [
+            (59, "94287082"),
+            (1111111109, "07081804"),
+            (1234567890, "89005924"),
+            (20000000000, "65353130"),
+        ] {
+            assert_eq!(totp_code(uri.as_bytes(), t).unwrap(), code);
+        }
+        assert_eq!(totp_code(SEED.as_bytes(), 59).unwrap(), "287082");
+        assert_eq!(
+            totp_code(SEED.to_lowercase().as_bytes(), 59).unwrap(),
+            "287082"
+        );
+    }
+
+    #[test]
+    fn rejects_bad_secrets() {
+        assert!(totp_code(b"not base32!", 0).is_err());
+        assert!(totp_code(b"otpauth://totp/x?secret=GEZDGNBV&algorithm=SHA256", 0).is_err());
+        assert!(totp_code(b"otpauth://totp/x?secret=GEZDGNBV&digits=3", 0).is_err());
+    }
+
+    #[test]
+    fn base32_roundtrip_of_known_value() {
+        assert_eq!(base32_decode("MZXW6YTBOI======").unwrap(), b"foobar");
+        assert_eq!(base32_decode("mzxw 6ytb oi").unwrap(), b"foobar");
+        assert_eq!(base32_decode("1"), None);
+    }
+
+    #[test]
+    fn pct_encodes_names() {
+        assert_eq!(pct_encode("prod/GitHub login"), "prod%2FGitHub%20login");
     }
 }

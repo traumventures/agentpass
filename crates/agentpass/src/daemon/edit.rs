@@ -2,8 +2,9 @@
 //!
 //! Ops are applied in three phases regardless of their order: deletes, then
 //! renames (all sources are taken out before any target is written, so
-//! swaps and folder moves work), then puts. Renames re-encrypt the value
-//! under its new name because the name is authenticated with the value.
+//! swaps and folder moves work), then puts. Renames move the sealed fields
+//! as they are (they are bound to the item id, not its name); version 1
+//! values, bound to the name, are resealed as version 2 fields.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -11,7 +12,7 @@ use zeroize::Zeroize;
 
 use super::Fail;
 use crate::crypto::{self, PrivateKey};
-use crate::vault::{self, SecretEntry, Vault};
+use crate::vault::{self, Item, ItemType, Vault};
 use agentpass_protocol::EditOp;
 
 fn invalid(msg: String) -> Fail {
@@ -47,8 +48,13 @@ fn apply_inner(v: &mut Vault, key: &PrivateKey, ops: &[EditOp]) -> Result<usize,
         return Err(invalid("nothing to save".into()));
     }
     let public = v.public_key()?;
+    if key.public_key() != public {
+        return Err(Fail::internal(
+            "the unlocked key does not belong to this vault",
+        ));
+    }
     let id = v.id().to_owned();
-    let mut work: BTreeMap<String, SecretEntry> = v.file.secrets.clone();
+    let mut work: BTreeMap<String, Item> = v.file.secrets.clone();
 
     for op in ops {
         if let EditOp::Delete { key: k } = op {
@@ -65,20 +71,20 @@ fn apply_inner(v: &mut Vault, key: &PrivateKey, ops: &[EditOp]) -> Result<usize,
             if !sources.insert(from.clone()) {
                 return Err(invalid(format!("{from} is renamed twice")));
             }
-            let entry = work
+            let mut item = work
                 .remove(from)
                 .ok_or_else(|| invalid(format!("cannot rename {from}: no such secret")))?;
-            let plain = crypto::open_value(key, &public, &id, from, &entry.value)
-                .map_err(|e| Fail::internal(format!("{from}: {e}")))?;
-            moved.push((to.clone(), entry.description, plain));
+            // v2 fields are bound to the item id and move as they are; v1
+            // values are bound to the name and get resealed.
+            upgrade_item(&mut item, from, key, &public, &id)?;
+            moved.push((to.clone(), item));
         }
     }
-    for (to, description, plain) in moved {
+    for (to, item) in moved {
         if work.contains_key(&to) {
             return Err(invalid(format!("cannot rename to {to}: it already exists")));
         }
-        let value = crypto::seal_value(&public, &id, &to, plain.as_slice())?;
-        work.insert(to, SecretEntry { description, value });
+        work.insert(to, item);
     }
 
     for op in ops {
@@ -89,21 +95,26 @@ fn apply_inner(v: &mut Vault, key: &PrivateKey, ops: &[EditOp]) -> Result<usize,
         } = op
         {
             check_name(k)?;
-            let description = match description {
-                Some(d) => clean_description(d.clone()),
-                None => work.get(k).and_then(|e| e.description.clone()),
-            };
-            let value = match value {
+            let exists = work.contains_key(k);
+            let item = work
+                .entry(k.clone())
+                .or_insert_with(|| Item::new(ItemType::Secret));
+            if let Some(d) = description {
+                item.description = clean_description(d.clone());
+            }
+            match value {
                 Some(val) if val.is_empty() => {
                     return Err(invalid(format!("{k}: the value is empty")))
                 }
-                Some(val) => crypto::seal_value(&public, &id, k, val.as_bytes())?,
-                None => work
-                    .get(k)
-                    .map(|e| e.value.clone())
-                    .ok_or_else(|| invalid(format!("{k}: a new secret needs a value")))?,
-            };
-            work.insert(k.clone(), SecretEntry { description, value });
+                Some(val) => {
+                    upgrade_item(item, k, key, &public, &id)?;
+                    let field = item.primary_field();
+                    let sealed = crypto::seal_field(&public, &id, &item.id, field, val.as_bytes())?;
+                    item.fields.insert(field.to_owned(), sealed);
+                }
+                None if !exists => return Err(invalid(format!("{k}: a new secret needs a value"))),
+                None => {}
+            }
         }
     }
 
@@ -111,22 +122,35 @@ fn apply_inner(v: &mut Vault, key: &PrivateKey, ops: &[EditOp]) -> Result<usize,
     Ok(ops.len())
 }
 
+/// Gives `item` an id and reseals its version 1 values as v2 fields.
+fn upgrade_item(
+    item: &mut Item,
+    name: &str,
+    key: &PrivateKey,
+    public: &[u8; crypto::KEY_LEN],
+    vault_id: &str,
+) -> Result<(), Fail> {
+    if item.id.is_empty() {
+        item.id = vault::new_item_id();
+    }
+    for (field, sealed) in item.fields.iter_mut() {
+        if crypto::is_v1_value(sealed) {
+            let plain = crypto::open_value(key, public, vault_id, name, sealed)
+                .map_err(|e| Fail::internal(format!("{name}: {e}")))?;
+            *sealed = crypto::seal_field(public, vault_id, &item.id, field, plain.as_slice())?;
+        }
+    }
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vault::{VaultFile, VERSION};
+    use crate::vault::VaultFile;
 
     fn vault() -> (tempfile::TempDir, Vault, PrivateKey) {
         let dir = tempfile::tempdir().unwrap();
         let key = PrivateKey::generate().unwrap();
-        let file = VaultFile {
-            version: VERSION,
-            vault_id: "V".into(),
-            name: "t".into(),
-            public_key: crypto::b64(&key.public_key()),
-            passkeys: vec![],
-            secrets: Default::default(),
-        };
+        let file = VaultFile::new("V".into(), "t".into(), &key);
         let path = dir.path().join("secrets.agentpass.toml");
         vault::write_atomic(&path, &file).unwrap();
         let mut v = Vault::load(&path).unwrap();
@@ -143,9 +167,27 @@ mod tests {
     }
 
     fn get(v: &Vault, key: &PrivateKey, k: &str) -> String {
-        let e = &v.file.secrets[k];
-        let p = crypto::open_value(key, &v.public_key().unwrap(), v.id(), k, &e.value).unwrap();
+        let field = v.file.secrets[k].primary_field();
+        let p = v.open_field(key, k, field).unwrap();
         String::from_utf8(p.as_slice().to_vec()).unwrap()
+    }
+
+    #[test]
+    fn renaming_version_1_values_reseals_them() {
+        let (_d, mut v, key) = vault();
+        let public = v.public_key().unwrap();
+        let old = crypto::seal_value(&public, v.id(), "OLD", b"legacy").unwrap();
+        let mut item = Item::new(ItemType::Secret);
+        item.fields.insert("value".into(), old);
+        v.file.secrets.insert("OLD".into(), item);
+        assert_eq!(get(&v, &key, "OLD"), "legacy");
+        let ops = vec![EditOp::Rename {
+            from: "OLD".into(),
+            to: "NEW".into(),
+        }];
+        apply(&mut v, &key, ops).unwrap();
+        assert_eq!(get(&v, &key, "NEW"), "legacy");
+        assert!(!crypto::is_v1_value(&v.file.secrets["NEW"].fields["value"]));
     }
 
     fn put(k: &str, val: Option<&str>, d: Option<&str>) -> EditOp {

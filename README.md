@@ -66,17 +66,20 @@ Set up agentpass (https://github.com/traumventures/agentpass) for me and show me
 | `setup [--name N]` | Create `secrets.agentpass.toml`, register a passkey |
 | `request KEY [-d DESC] [--reason R]` | Ask the user for a secret (`wait` prints the final name they chose) |
 | `generate KEY [-d DESC] [-l LEN] [--charset C] [-- cmd]` | Store a random value without unlocking; optionally hand it to `cmd` as env var (kept only if `cmd` succeeds) |
-| `cmd \| set KEY [-d DESC]` | Store a value from stdin without unlocking |
+| `cmd \| set KEY [--field F] [-d DESC]` | Store a value from stdin without unlocking |
+| `meta KEY [--type T] [--url U] [--username N] [--label L]… [--agents use\|none]` | Plain-text metadata of an item (login, card, note, totp, secret); works while locked |
 | `edit` | Passkey-protected editor: add, change, rename, delete secrets and folders |
 | `mv FROM TO` | Rename or move a secret or folder (`prod/`); needs an unlocked vault, never overwrites |
 | `rm [-r] KEY…` | Delete secrets, or folders with `-r`; works while locked |
 | `list [--json]` | Names and descriptions (works while locked) |
 | `unlock` · `wait` | Print an unlock link (24 h preselected) · block until unlocked |
 | `wait FLOW_ID` | Block until a browser step (setup, request, edit) is done; prints its result |
-| `get KEY` | Value to stdout, for piping (refuses a terminal unless `--reveal`) |
+| `get KEY [--field F] [--totp]` | Value to stdout, for piping (refuses a terminal unless `--reveal`; `--totp` prints the current one-time code) |
 | `run -e KEY -e NAME=KEY -- cmd` | Run `cmd` with secrets as env vars |
 | `lock [--all]` · `status` | Lock now · show state and time left |
-| `name [NEW]` · `passkey add\|list\|remove` | Vault name · backup passkeys |
+| `name [NEW] [--scope shared\|private] [--owner O]…` · `passkey add\|list\|remove` | Vault name and owner · backup passkeys |
+| `recovery add\|list\|remove` · `unlock --paper-key` | Paper keys against lock-out · unlock with one (24 h) |
+| `export --keepass FILE.kdbx` | Emergency export of everything into a KeePass file with its own password (terminal only) |
 | `skill` · `init-skill` | Print · install the agent skill (Claude Code, Codex, Cursor, Copilot, Gemini CLI, OpenCode) |
 
 Exit codes: `0` ok · `1` error/declined · `2` usage or several vaults · `3` locked · `4` not found · `5` timeout.
@@ -89,26 +92,48 @@ Writing needs no unlock: values are sealed to the vault's public key. `generate`
 - agentpass uses the one in the current directory or the nearest parent. Several in one directory: it lists them; choose with `--file path` (relative) or `AGENTPASS_FILE`.
 - `/` in a name makes folders: `production/DB_PASSWORD`, `testing/DB_PASSWORD`. `run -e production/DB_PASSWORD` exports `DB_PASSWORD`.
 
+- Each item has a type (`secret`, `login`, `card`, `note`, `totp`) and fields: `value` for a secret, `password` for a login, `number`/`cvc` for a card, … `set --field` and `get --field` reach any field; without it they use the item's main field. Name, URL, user name, labels and description are plain text on purpose (people and agents see what exists without unlocking); only field values are encrypted.
+- `agents = "none"` (default for cards) keeps an item away from agents: the daemon hands it out only to an interactive `get` on a terminal. That is a rule of the daemon, not encryption.
+
 ```toml
-version = 1
+version = 2
 vault_id = "01K7…"
 name = "my-project"
-public_key = "base64…"                  # X25519
+scope = "shared"                         # or "private"
+public_key = "base64…"                   # X25519; every field is sealed to it
+vault_key = "-----BEGIN AGE ENCRYPTED FILE-----…"   # the private key, encrypted to every passkey and paper key
 
 [[passkeys]]
 label = "YubiKey 5C"
 credential_id = "base64url…"
 prf_salt = "base64url…"
-wrapped_private_key = "apw1:…"          # vault key, wrapped by this passkey's PRF output
+recipient = "age1…"                      # derived from this passkey's PRF output
 
-[secrets."production/DB_PASSWORD"]
+[[recovery]]
+label = "Paper key 1"
+recipient = "age1…"                      # the secret half exists only on paper
+
+[items."production/DB_PASSWORD"]
+id = "01K8…"
 description = "Postgres app user"
-value = "ap1:…"                         # encrypted to public_key
+fields.value = "ap2:…"
+
+[items.github]
+id = "01K9…"
+type = "login"
+url = "https://github.com"
+username = "ops@example.com"
+labels = ["dev"]
+fields.password = "ap2:…"
+fields.totp = "ap2:…"
 ```
+
+Version 1 files still load; the first unlock rewrites them as version 2 (values stay sealed, nothing is lost). Older agentpass binaries cannot read version 2 files: update every machine that uses the vault.
 
 ## Security
 
-- **Crypto:** the passkey's WebAuthn **PRF** output → HKDF → unwraps the vault's X25519 key (XChaCha20-Poly1305). Values are sealed to the public key (X25519 + HKDF + ChaCha20-Poly1305), bound to vault id and name.
+- **Crypto:** the passkey's WebAuthn **PRF** output → HKDF → an age X25519 identity. The vault's X25519 private key is an age file (`vault_key`) encrypted to every passkey and paper key, so adding or removing a key never touches the values. Each field is sealed on its own to the public key (X25519 + HKDF + ChaCha20-Poly1305), bound to vault id, item id and field name, so a value can't be moved to another item or field unnoticed. Removing a passkey or paper key rotates the key pair and reseals every field (copies of the old file in git history still open with the removed key).
+- **Paper keys:** `agentpass recovery add` shows an age secret key once on the terminal; write it down and keep it offline. It unlocks the vault when every passkey is lost.
 - **Daemon memory:** the key lives in `mlock`ed, `MADV_DONTDUMP` pages with guard pages, is zeroized on lock/expiry/sleep/logout, no core dumps, `PR_SET_DUMPABLE=0` / `PT_DENY_ATTACH` against same-user `ptrace`.
 - **Access:** Unix socket `0600` in a `0700` dir with peer-uid check; web UI on `127.0.0.1` only, `localhost` hosts only, same-origin POSTs, strict CSP, one-time 60-minute link tokens in the URL fragment.
 - **Editor:** needs the passkey, but doesn't unlock the vault for agents; existing values are never sent to the page.
@@ -120,7 +145,7 @@ value = "ap1:…"                         # encrypted to public_key
 
 - **Which passkeys?** Any with WebAuthn PRF: YubiKey 5 and other FIDO2 keys, iCloud Keychain, Google Password Manager, 1Password, Bitwarden, in current Chrome, Safari, Firefox or Edge.
 - **Remote machine?** `ssh -L 47117:localhost:47117 host`, then open the link locally (any forwarded port works).
-- **Lost passkey?** Values can't be recovered. Add a backup: `agentpass passkey add`.
+- **Lost passkey?** Unlock with a paper key (`agentpass unlock --paper-key`) or a backup passkey; without either, values can't be recovered. Add both: `agentpass passkey add`, `agentpass recovery add`.
 - **Env vars:** `AGENTPASS_FILE`, `AGENTPASS_PORT` (default 47117), `AGENTPASS_RUNTIME_DIR`, `AGENTPASS_IDLE_EXIT_SECS`.
 
 ## Development

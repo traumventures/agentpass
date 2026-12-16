@@ -5,7 +5,7 @@ description: Use secrets (API keys, tokens, passwords, credentials such as GITHU
 
 # agentpass: using secrets safely
 
-agentpass keeps secrets in a `*.agentpass.toml` vault (default `secrets.agentpass.toml`). Names, folders and descriptions are plain text; values are encrypted. The user unlocks the vault with a passkey in their browser; only then can the `agentpass` CLI hand out values.
+agentpass keeps secrets in a `*.agentpass.toml` vault (default `secrets.agentpass.toml`). Names, folders, descriptions, URLs, user names and labels are plain text; values are encrypted. The user unlocks the vault with a passkey in their browser; only then can the `agentpass` CLI hand out values.
 
 ## Rules
 
@@ -62,6 +62,20 @@ agentpass request production/STRIPE_KEY -d "Stripe live secret key" --reason "de
 ```
 
 Use the browser-step pattern above. On the page the user sees the vault's tree with your suggestion, can change the folder, name and description, and type the value. Then `agentpass wait <ID>` blocks until they save (exit 0) or decline (exit 1) and prints the **final name**. Use that name, it may differ from your suggestion. Pick folders that match the existing tree (`agentpass list`), e.g. `production/` vs `testing/`.
+
+## Logins, fields and one-time codes
+
+Items have a type (`secret`, `login`, `card`, `note`, `totp`), plain-text metadata (URL, user name, labels, description) and encrypted fields. `agentpass list --json` shows all of it without unlocking. A login's password is its main field; other fields need `--field`:
+
+```sh
+agentpass get github | some-command --password-stdin            # main field (password)
+agentpass get github --field api_key | gh auth login --with-token
+agentpass get github --totp                                      # current 2FA code, fine to read
+agentpass generate github --field password                       # new password for a login
+agentpass meta github --type login --url https://github.com --username ops@example.com --label dev
+```
+
+Items marked `agents = "none"` (cards by default) answer exit 1 to you: they are for the user only. Don't work around it. Paper keys (`recovery`), `unlock --paper-key` and `export --keepass` are for the user at a terminal; never run them yourself.
 
 ## Renaming, moving and deleting
 

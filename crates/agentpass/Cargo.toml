@@ -38,7 +38,12 @@ ulid = "1"
 humantime = "2"
 dirs = "5"
 open = "5"
-dialoguer = { version = "0.11", default-features = false }
+dialoguer = { version = "0.11", default-features = false, features = ["password"] }
+age = { version = "0.11", default-features = false, features = ["armor"] }
+sha1 = "0.10"
+keepass = { version = "0.18", features = ["save_kdbx4"] }
+hmac = "0.12"
+bech32 = "0.9"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = { version = "5", default-features = false, features = ["tokio"] }

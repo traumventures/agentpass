@@ -16,7 +16,7 @@ fn full_cycle_through_the_real_daemon() {
 
     sb.put("DB_PASSWORD", b"pa55", Some("postgres"));
     let toml = std::fs::read_to_string(sb.vault()).unwrap();
-    assert!(toml.contains("[secrets.DB_PASSWORD]") && !toml.contains("pa55"));
+    assert!(toml.contains("[items.DB_PASSWORD]") && !toml.contains("pa55"));
 
     assert_eq!(code(&sb.run(&["get", "DB_PASSWORD"], None)), 3);
     assert_eq!(code(&sb.run(&["status"], None)), 3);
@@ -41,7 +41,16 @@ fn full_cycle_through_the_real_daemon() {
     let list: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
     assert_eq!(
         list,
-        serde_json::json!([{"key": "DB_PASSWORD", "description": "postgres"}])
+        serde_json::json!([{
+            "key": "DB_PASSWORD",
+            "type": "secret",
+            "description": "postgres",
+            "url": null,
+            "username": null,
+            "labels": [],
+            "agents": "use",
+            "fields": ["value"],
+        }])
     );
 
     assert!(sb.run(&["lock"], None).status.success());

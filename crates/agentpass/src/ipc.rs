@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 use crate::secmem::SecureBuf;
 
 pub const MAX_HEADER: usize = 64 * 1024;
+/// Largest secret a request may carry after its line (a paper key).
+pub const MAX_PAYLOAD: usize = 4096;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -51,6 +53,34 @@ pub enum Request {
     Get {
         vault_path: PathBuf,
         key: String,
+        /// Field of the item; its main field when absent.
+        #[serde(default)]
+        field: Option<String>,
+        /// A person at a terminal asks (see [`crate::vault::AgentAccess`]).
+        #[serde(default)]
+        interactive: bool,
+    },
+    /// Removes a passkey or paper key (by label or id) and rotates the
+    /// vault key. Needs the vault unlocked.
+    RemoveKey {
+        vault_path: PathBuf,
+        #[serde(default)]
+        passkey: Option<String>,
+        #[serde(default)]
+        recovery: Option<String>,
+    },
+    /// Adds a paper key (an age recipient) to the vault key file. Needs the
+    /// vault unlocked.
+    AddRecovery {
+        vault_path: PathBuf,
+        label: String,
+        recipient: String,
+    },
+    /// Unlocks with a paper key, sent as `len` raw bytes after the line.
+    UnlockRecovery {
+        vault_path: PathBuf,
+        duration_secs: u64,
+        len: usize,
     },
     /// Renames secrets (old, new); needs the vault unlocked because values
     /// are re-encrypted under their new names. All or nothing.
@@ -251,12 +281,17 @@ impl Client {
         let mut line = serde_json::to_vec(req)?;
         line.push(b'\n');
         stream.write_all(&line)?;
-        let header = read_line(&mut stream)?;
+        let resp = Self::read_response(&mut stream)?;
+        Ok((stream, resp))
+    }
+
+    fn read_response(stream: &mut UnixStream) -> Result<Response> {
+        let header = read_line(stream)?;
         let resp: Response = serde_json::from_slice(&header).context("invalid daemon response")?;
         if let Response::Error { code, message } = resp {
             return Err(DaemonError { code, message }.into());
         }
-        Ok((stream, resp))
+        Ok(resp)
     }
 
     pub fn request(&self, req: &Request) -> Result<Response> {
@@ -265,9 +300,24 @@ impl Client {
 
     /// Fetches a secret value into locked memory.
     pub fn get_secret(&self, vault_path: &Path, key: &str) -> Result<SecureBuf> {
+        self.get_field(vault_path, key, None, false)
+    }
+
+    /// Fetches one field of an item (its main field for `None`) into locked
+    /// memory. `interactive` marks a person at a terminal: only then are
+    /// items with `agents = "none"` handed out.
+    pub fn get_field(
+        &self,
+        vault_path: &Path,
+        key: &str,
+        field: Option<&str>,
+        interactive: bool,
+    ) -> Result<SecureBuf> {
         let (mut stream, resp) = self.send(&Request::Get {
             vault_path: vault_path.to_owned(),
             key: key.to_owned(),
+            field: field.map(str::to_owned),
+            interactive,
         })?;
         let Response::Secret { len } = resp else {
             bail!("unexpected daemon response");
@@ -278,6 +328,31 @@ impl Client {
         let mut buf = SecureBuf::new(len)?;
         stream.read_exact(buf.as_mut_slice())?;
         Ok(buf)
+    }
+
+    /// Unlocks a vault with a paper key. The key goes as raw bytes after the
+    /// request line, never inside the JSON.
+    pub fn unlock_recovery(
+        &self,
+        vault_path: &Path,
+        paper_key: &[u8],
+        duration_secs: u64,
+    ) -> Result<Response> {
+        if paper_key.is_empty() || paper_key.len() > MAX_PAYLOAD {
+            bail!("not a paper key");
+        }
+        let req = Request::UnlockRecovery {
+            vault_path: vault_path.to_owned(),
+            duration_secs,
+            len: paper_key.len(),
+        };
+        let mut stream = UnixStream::connect(&self.path)
+            .with_context(|| format!("connecting to {}", self.path.display()))?;
+        let mut line = serde_json::to_vec(&req)?;
+        line.push(b'\n');
+        stream.write_all(&line)?;
+        stream.write_all(paper_key)?;
+        Self::read_response(&mut stream)
     }
 }
 

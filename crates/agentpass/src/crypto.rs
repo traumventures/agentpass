@@ -25,6 +25,7 @@ pub const PRF_LEN: usize = 32;
 const TAG_LEN: usize = 16;
 const VALUE_PREFIX: &str = "ap1:";
 const WRAP_PREFIX: &str = "apw1:";
+const FIELD_PREFIX: &str = "ap2:";
 /// Upper bound for a single secret value.
 pub const MAX_VALUE_LEN: usize = 1 << 20;
 
@@ -132,15 +133,41 @@ impl PrivateKey {
     }
 }
 
-fn value_aad(vault_id: &str, key_name: &str) -> Vec<u8> {
-    let mut aad = b"agentpass v1 value\0".to_vec();
-    aad.extend_from_slice(vault_id.as_bytes());
-    aad.push(0);
-    aad.extend_from_slice(key_name.as_bytes());
+/// One kind of sealed value: its AAD tag, HKDF info and text prefix.
+struct Domain {
+    aad: &'static [u8],
+    info: &'static [u8],
+    prefix: &'static str,
+}
+
+/// v1 values, bound to the vault id and the secret's name.
+const V1_VALUE: Domain = Domain {
+    aad: b"agentpass v1 value\0",
+    info: b"agentpass v1 value key",
+    prefix: VALUE_PREFIX,
+};
+
+/// v2 item fields, bound to the vault id, the item's stable id and the field
+/// name (not the item's name, so items can be renamed while locked).
+const V2_FIELD: Domain = Domain {
+    aad: b"agentpass v2 field\0",
+    info: b"agentpass v2 field key",
+    prefix: FIELD_PREFIX,
+};
+
+fn aad(domain: &Domain, parts: &[&str]) -> Vec<u8> {
+    let mut aad = domain.aad.to_vec();
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            aad.push(0);
+        }
+        aad.extend_from_slice(part.as_bytes());
+    }
     aad
 }
 
 fn value_cipher(
+    domain: &Domain,
     shared: &[u8; KEY_LEN],
     eph_pub: &[u8; KEY_LEN],
     recipient: &[u8; KEY_LEN],
@@ -154,16 +181,15 @@ fn value_cipher(
     salt[KEY_LEN..].copy_from_slice(recipient);
     let hk = Hkdf::<Sha256>::new(Some(&salt), shared);
     let mut key = Zeroizing::new([0u8; 32]);
-    hk.expand(b"agentpass v1 value key", key.as_mut())
+    hk.expand(domain.info, key.as_mut())
         .expect("valid HKDF length");
     Ok(ChaCha20Poly1305::new(key.as_ref().into()))
 }
 
-/// Encrypts a value to the vault's public key.
-pub fn seal_value(
+fn seal(
+    domain: &Domain,
     public: &[u8; KEY_LEN],
-    vault_id: &str,
-    key_name: &str,
+    aad: &[u8],
     plaintext: &[u8],
 ) -> Result<String, CryptoError> {
     if plaintext.len() > MAX_VALUE_LEN {
@@ -172,29 +198,28 @@ pub fn seal_value(
     let eph = Zeroizing::new(random_bytes::<KEY_LEN>()?);
     let eph_pub = x25519_dalek::x25519(*eph, x25519_dalek::X25519_BASEPOINT_BYTES);
     let shared = Zeroizing::new(x25519_dalek::x25519(*eph, *public));
-    let cipher = value_cipher(&shared, &eph_pub, public)?;
+    let cipher = value_cipher(domain, &shared, &eph_pub, public)?;
     // Each value uses a fresh ephemeral key, so a fixed nonce is safe.
     let nonce = Default::default();
     let mut buf = Zeroizing::new(Vec::with_capacity(KEY_LEN + plaintext.len() + TAG_LEN));
     buf.extend_from_slice(&eph_pub);
     buf.extend_from_slice(plaintext);
     let tag = cipher
-        .encrypt_in_place_detached(&nonce, &value_aad(vault_id, key_name), &mut buf[KEY_LEN..])
+        .encrypt_in_place_detached(&nonce, aad, &mut buf[KEY_LEN..])
         .map_err(|_| CryptoError::Malformed)?;
     buf.extend_from_slice(&tag);
-    Ok(format!("{VALUE_PREFIX}{}", b64(&buf)))
+    Ok(format!("{}{}", domain.prefix, b64(&buf)))
 }
 
-/// Decrypts a sealed value straight into locked memory.
-pub fn open_value(
+fn open(
+    domain: &Domain,
     key: &PrivateKey,
     public: &[u8; KEY_LEN],
-    vault_id: &str,
-    key_name: &str,
+    aad: &[u8],
     sealed: &str,
 ) -> Result<SecureBuf, CryptoError> {
     let raw = sealed
-        .strip_prefix(VALUE_PREFIX)
+        .strip_prefix(domain.prefix)
         .and_then(from_b64)
         .ok_or(CryptoError::Malformed)?;
     if raw.len() < KEY_LEN + TAG_LEN {
@@ -203,17 +228,89 @@ pub fn open_value(
     let eph_pub: [u8; KEY_LEN] = raw[..KEY_LEN].try_into().unwrap();
     let (ct, tag) = raw[KEY_LEN..].split_at(raw.len() - KEY_LEN - TAG_LEN);
     let shared = key.diffie_hellman(&eph_pub);
-    let cipher = value_cipher(&shared, &eph_pub, public)?;
+    let cipher = value_cipher(domain, &shared, &eph_pub, public)?;
     let mut out = SecureBuf::from_slice(ct)?;
     cipher
         .decrypt_in_place_detached(
             &Default::default(),
-            &value_aad(vault_id, key_name),
+            aad,
             out.as_mut_slice(),
             Tag::from_slice(tag),
         )
         .map_err(|_| CryptoError::Decrypt)?;
     Ok(out)
+}
+
+/// Encrypts a v1 value to the vault's public key (bound to its name).
+pub fn seal_value(
+    public: &[u8; KEY_LEN],
+    vault_id: &str,
+    key_name: &str,
+    plaintext: &[u8],
+) -> Result<String, CryptoError> {
+    seal(
+        &V1_VALUE,
+        public,
+        &aad(&V1_VALUE, &[vault_id, key_name]),
+        plaintext,
+    )
+}
+
+/// Decrypts a sealed v1 value straight into locked memory.
+pub fn open_value(
+    key: &PrivateKey,
+    public: &[u8; KEY_LEN],
+    vault_id: &str,
+    key_name: &str,
+    sealed: &str,
+) -> Result<SecureBuf, CryptoError> {
+    open(
+        &V1_VALUE,
+        key,
+        public,
+        &aad(&V1_VALUE, &[vault_id, key_name]),
+        sealed,
+    )
+}
+
+/// Encrypts one field of an item to the vault's public key. Only the public
+/// key is needed, so agents can add values while the vault is locked.
+pub fn seal_field(
+    public: &[u8; KEY_LEN],
+    vault_id: &str,
+    item_id: &str,
+    field: &str,
+    plaintext: &[u8],
+) -> Result<String, CryptoError> {
+    seal(
+        &V2_FIELD,
+        public,
+        &aad(&V2_FIELD, &[vault_id, item_id, field]),
+        plaintext,
+    )
+}
+
+/// Decrypts one field of an item straight into locked memory.
+pub fn open_field(
+    key: &PrivateKey,
+    public: &[u8; KEY_LEN],
+    vault_id: &str,
+    item_id: &str,
+    field: &str,
+    sealed: &str,
+) -> Result<SecureBuf, CryptoError> {
+    open(
+        &V2_FIELD,
+        key,
+        public,
+        &aad(&V2_FIELD, &[vault_id, item_id, field]),
+        sealed,
+    )
+}
+
+/// True for a v1 value (bound to the secret's name instead of an item id).
+pub fn is_v1_value(sealed: &str) -> bool {
+    sealed.starts_with(VALUE_PREFIX)
 }
 
 fn wrap_aad(vault_id: &str, credential_id: &str) -> Vec<u8> {
@@ -282,6 +379,86 @@ pub fn unwrap_private_key(
             Tag::from_slice(&raw[24 + KEY_LEN..]),
         )
         .map_err(|_| CryptoError::Decrypt)?;
+    let key = PrivateKey(out);
+    if &key.public_key() != public {
+        return Err(CryptoError::Decrypt);
+    }
+    Ok(key)
+}
+
+/// HKDF salt for deriving a passkey's age identity from its PRF output.
+const RECIPIENT_SALT: &[u8] = b"agentpass v2 recipient";
+
+/// The age identity of a passkey: an X25519 secret derived from the PRF
+/// output and bound to the credential id. Deliberately not bound to a vault,
+/// so the same passkey (with its PRF salt) can be a recipient of several
+/// vaults, e.g. a shared company vault and a private one.
+pub fn passkey_identity(
+    prf_output: &[u8],
+    credential_id: &str,
+) -> Result<age::x25519::Identity, CryptoError> {
+    use bech32::ToBase32;
+    let hk = Hkdf::<Sha256>::new(Some(RECIPIENT_SALT), prf_output);
+    let mut sk = Zeroizing::new([0u8; KEY_LEN]);
+    hk.expand(credential_id.as_bytes(), sk.as_mut())
+        .expect("valid HKDF length");
+    let encoded = Zeroizing::new(
+        bech32::encode("age-secret-key-", sk.to_base32(), bech32::Variant::Bech32)
+            .map_err(|_| CryptoError::Malformed)?
+            .to_uppercase(),
+    );
+    encoded
+        .parse::<age::x25519::Identity>()
+        .map_err(|_| CryptoError::Malformed)
+}
+
+/// Parses an `age1…` X25519 recipient.
+pub fn parse_recipient(s: &str) -> Result<age::x25519::Recipient, CryptoError> {
+    s.parse().map_err(|_| CryptoError::Malformed)
+}
+
+/// Encrypts the vault's private key as an ASCII-armored age file to every
+/// recipient (passkeys and paper keys). Readable with stock `rage -d -i`.
+pub fn seal_vault_key(key: &PrivateKey, recipients: &[String]) -> Result<String, CryptoError> {
+    use std::io::Write;
+    let parsed = recipients
+        .iter()
+        .map(|r| parse_recipient(r))
+        .collect::<Result<Vec<_>, _>>()?;
+    if parsed.is_empty() {
+        return Err(CryptoError::Malformed);
+    }
+    let encryptor =
+        age::Encryptor::with_recipients(parsed.iter().map(|r| r as &dyn age::Recipient))
+            .map_err(|_| CryptoError::Malformed)?;
+    let mut out = Vec::new();
+    let armor = age::armor::ArmoredWriter::wrap_output(&mut out, age::armor::Format::AsciiArmor)?;
+    let mut w = encryptor.wrap_output(armor)?;
+    w.write_all(key.0.as_slice())?;
+    w.finish()?.finish()?;
+    String::from_utf8(out).map_err(|_| CryptoError::Malformed)
+}
+
+/// Decrypts the vault key file with one identity and checks the key against
+/// the vault's public key.
+pub fn open_vault_key(
+    armored: &str,
+    identity: &dyn age::Identity,
+    public: &[u8; KEY_LEN],
+) -> Result<PrivateKey, CryptoError> {
+    use std::io::Read;
+    let reader = age::armor::ArmoredReader::new(armored.as_bytes());
+    let decryptor = age::Decryptor::new(reader).map_err(|_| CryptoError::Malformed)?;
+    let mut r = decryptor
+        .decrypt(std::iter::once(identity))
+        .map_err(|_| CryptoError::Decrypt)?;
+    let mut out = SecureBuf::new(KEY_LEN)?;
+    r.read_exact(out.as_mut_slice())
+        .map_err(|_| CryptoError::Decrypt)?;
+    let mut extra = [0u8; 1];
+    if r.read(&mut extra).map_err(|_| CryptoError::Decrypt)? != 0 {
+        return Err(CryptoError::Malformed);
+    }
     let key = PrivateKey(out);
     if &key.public_key() != public {
         return Err(CryptoError::Decrypt);
@@ -411,5 +588,75 @@ mod tests {
                 &msg[..]
             );
         }
+    }
+
+    #[test]
+    fn field_roundtrip_and_binding() {
+        let (k, p) = setup();
+        let s = seal_field(&p, "vault", "01ITEM", "password", b"hunter2").unwrap();
+        assert!(s.starts_with("ap2:"));
+        assert!(!is_v1_value(&s));
+        let out = open_field(&k, &p, "vault", "01ITEM", "password", &s).unwrap();
+        assert_eq!(out.as_slice(), b"hunter2");
+        for (v, i, f) in [
+            ("other", "01ITEM", "password"),
+            ("vault", "01OTHER", "password"),
+            ("vault", "01ITEM", "username"),
+        ] {
+            assert!(matches!(
+                open_field(&k, &p, v, i, f, &s),
+                Err(CryptoError::Decrypt)
+            ));
+        }
+        // v1 and v2 ciphertexts are not interchangeable.
+        let v1 = seal_value(&p, "vault", "K", b"x").unwrap();
+        assert!(is_v1_value(&v1));
+        assert!(open_field(&k, &p, "vault", "K", "value", &v1).is_err());
+        assert!(open_value(&k, &p, "vault", "K", &s).is_err());
+    }
+
+    #[test]
+    fn passkey_identity_is_deterministic_and_bound() {
+        use age::secrecy::ExposeSecret;
+        let prf = [7u8; 32];
+        let a = passkey_identity(&prf, "cred").unwrap();
+        let b = passkey_identity(&prf, "cred").unwrap();
+        assert_eq!(a.to_string().expose_secret(), b.to_string().expose_secret());
+        let c = passkey_identity(&prf, "other").unwrap();
+        assert_ne!(a.to_public().to_string(), c.to_public().to_string());
+        let d = passkey_identity(&[8u8; 32], "cred").unwrap();
+        assert_ne!(a.to_public().to_string(), d.to_public().to_string());
+        assert!(a.to_public().to_string().starts_with("age1"));
+    }
+
+    #[test]
+    fn vault_key_opens_for_every_recipient_only() {
+        let (k, p) = setup();
+        let pk = passkey_identity(&[1u8; 32], "cred").unwrap();
+        let paper = age::x25519::Identity::generate();
+        let stranger = age::x25519::Identity::generate();
+        let file = seal_vault_key(
+            &k,
+            &[pk.to_public().to_string(), paper.to_public().to_string()],
+        )
+        .unwrap();
+        assert!(file.starts_with("-----BEGIN AGE ENCRYPTED FILE-----"));
+        for id in [&pk, &paper] {
+            let got = open_vault_key(&file, id, &p).unwrap();
+            assert_eq!(got.expose(), k.expose());
+        }
+        assert!(matches!(
+            open_vault_key(&file, &stranger, &p),
+            Err(CryptoError::Decrypt)
+        ));
+        // A key file for another vault is rejected by the public key check.
+        let (_, other_pub) = setup();
+        assert!(matches!(
+            open_vault_key(&file, &pk, &other_pub),
+            Err(CryptoError::Decrypt)
+        ));
+        assert!(seal_vault_key(&k, &[]).is_err());
+        assert!(seal_vault_key(&k, &["nope".into()]).is_err());
+        assert!(open_vault_key("garbage", &pk, &p).is_err());
     }
 }
