@@ -117,6 +117,10 @@ pub struct PasskeyEntry {
     pub wrapped_private_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<String>,
+    /// Whose passkey this is (one of the vault's `owners`). In a private
+    /// vault every passkey belongs to its one owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -251,6 +255,12 @@ pub struct Item {
     /// `None`: the type's default ([`ItemType::default_agents`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agents: Option<AgentAccess>,
+    /// Signature over the metadata that matters for access (type, URL,
+    /// username, agent access), made with the vault key
+    /// ([`crypto::meta_mac`]). Missing or not matching: the item counts as
+    /// unverified (see [`Vault::settle_item`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sig: Option<String>,
     /// Sealed fields by name (`ap3:`; `ap2:` or `ap1:` until the next unlock).
     #[serde(default)]
     pub fields: BTreeMap<String, String>,
@@ -432,8 +442,12 @@ impl Vault {
         if item.id.is_empty() {
             item.id = new_item_id();
         }
-        let access = item.agent_access().as_str();
-        let sealed = crypto::seal_field(&public, &vault_id, &item.id, field, access, value)?;
+        // Sealed with the declared access even if the declaration was forged:
+        // the value is the writer's own, and reading other fields still needs
+        // a valid signature (see `open_sealed`).
+        let access = item.agent_access();
+        let sealed =
+            crypto::seal_field(&public, &vault_id, &item.id, field, access.as_str(), value)?;
         item.fields.insert(field.to_owned(), sealed);
         Ok(())
     }
@@ -487,11 +501,155 @@ impl Vault {
         effective_access(key, &self.public_key()?, self.id(), name, item)
     }
 
-    /// Sets an item's agent access and reseals every field with it. Opening
-    /// an item to agents needs the private key, so it cannot be done by
-    /// editing the file; the daemon does it only after a person confirmed
-    /// it with a passkey.
+    /// Sets an item's agent access, reseals every field with it and signs
+    /// the item. Opening an item to agents needs the private key, so it
+    /// cannot be done by editing the file; the daemon does it only after a
+    /// person confirmed it with a passkey (this also accepts the item's
+    /// metadata as it is).
     pub fn reseal_item(&mut self, key: &PrivateKey, name: &str, access: AgentAccess) -> Result<()> {
+        let public = self.public_key()?;
+        let vault_id = self.file.vault_id.clone();
+        let item = self
+            .file
+            .secrets
+            .get(name)
+            .ok_or_else(|| anyhow!("no item named {name:?}"))?;
+        let opened = open_all(key, &public, &vault_id, name, item)?;
+        let mut next = item.clone();
+        let fresh = next.id.is_empty();
+        if fresh {
+            next.id = new_item_id();
+        }
+        reseal_fields(&public, &vault_id, &mut next, &opened, access, fresh)?;
+        sign_item(key, &vault_id, &mut next);
+        self.file.secrets.insert(name.to_owned(), next);
+        Ok(())
+    }
+
+    /// Accepts an item's metadata as it is (after a person confirmed it):
+    /// reseals its fields with the declared access and signs it.
+    pub fn accept_item(&mut self, key: &PrivateKey, name: &str) -> Result<()> {
+        let access = self
+            .file
+            .secrets
+            .get(name)
+            .ok_or_else(|| anyhow!("no item named {name:?}"))?
+            .agent_access();
+        self.reseal_item(key, name, access)
+    }
+
+    /// Whether an item's metadata is signed with the vault key.
+    pub fn item_status(&self, key: &PrivateKey, name: &str) -> Result<MetaCheck> {
+        let item = self
+            .file
+            .secrets
+            .get(name)
+            .ok_or_else(|| anyhow!("no item named {name:?}"))?;
+        let opened = open_all(key, &self.public_key()?, self.id(), name, item)?;
+        let seals: Vec<Seal> = opened.into_iter().map(|(_, _, s)| s).collect();
+        Ok(item_check(key, self.id(), item, &seals))
+    }
+
+    /// Items whose metadata is not signed with the vault key.
+    pub fn unverified(&self, key: &PrivateKey) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        for name in self.file.secrets.keys() {
+            if self.item_status(key, name)? != MetaCheck::Valid {
+                out.push(name.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Brings one item in line with what its signature proves, and signs it
+    /// where that is safe. Returns whether it changed.
+    ///
+    /// - Signed: the declared access, closed if a field was closed while
+    ///   locked; fields sealed otherwise (a value stored without the key is
+    ///   sealed closed) are resealed.
+    /// - Not signed, but `trust_declared` (the vault was never signed, see
+    ///   [`Vault::meta_state`]): the declaration, unless it opens a field
+    ///   sealed closed. Signed.
+    /// - Never signed (stored without the key): open to agents only if
+    ///   declared and every field is sealed open (nothing an agent could not
+    ///   already read), then signed.
+    /// - Otherwise (a signature that does not match): closed and left
+    ///   unverified until a person accepts it.
+    pub fn settle_item(
+        &mut self,
+        key: &PrivateKey,
+        name: &str,
+        trust_declared: bool,
+    ) -> Result<bool> {
+        let public = self.public_key()?;
+        let vault_id = self.file.vault_id.clone();
+        let item = self
+            .file
+            .secrets
+            .get(name)
+            .ok_or_else(|| anyhow!("no item named {name:?}"))?;
+        let opened = open_all(key, &public, &vault_id, name, item)?;
+        let seals: Vec<Seal> = opened.iter().map(|(_, _, s)| s.clone()).collect();
+        let check = item_check(key, &vault_id, item, &seals);
+        let declared = item.agent_access();
+        let any_closed = seals.iter().any(|s| matches!(s, Seal::Closed { .. }));
+        let (target, sign) = match check {
+            MetaCheck::Valid if any_closed => (AgentAccess::None, true),
+            MetaCheck::Valid => (declared, true),
+            MetaCheck::Missing if trust_declared => {
+                let shut = any_closed
+                    || (declared == AgentAccess::Use
+                        && seals.contains(&Seal::Sealed(AgentAccess::None)));
+                (if shut { AgentAccess::None } else { declared }, true)
+            }
+            MetaCheck::Missing
+                if declared == AgentAccess::Use
+                    && seals.iter().all(|s| *s == Seal::Sealed(AgentAccess::Use)) =>
+            {
+                (AgentAccess::Use, true)
+            }
+            _ => (AgentAccess::None, false),
+        };
+        let mut next = item.clone();
+        let fresh = next.id.is_empty();
+        if fresh {
+            next.id = new_item_id();
+        }
+        reseal_fields(&public, &vault_id, &mut next, &opened, target, fresh)?;
+        if sign {
+            sign_item(key, &vault_id, &mut next);
+        }
+        let changed = next != *item;
+        if changed {
+            self.file.secrets.insert(name.to_owned(), next);
+        }
+        Ok(changed)
+    }
+
+    /// [`Vault::settle_item`] for every item. Returns whether anything changed.
+    pub fn settle(&mut self, key: &PrivateKey) -> Result<bool> {
+        let trust = self.trusts_declared(key);
+        let names: Vec<String> = self.file.secrets.keys().cloned().collect();
+        let mut changed = false;
+        for name in names {
+            changed |= self.settle_item(key, &name, trust)?;
+        }
+        Ok(changed)
+    }
+
+    /// Whether unsigned items keep their declared access when settled: only
+    /// in a vault that was never signed (no metadata digest, no item
+    /// signature), i.e. one from before signed metadata.
+    pub fn trusts_declared(&self, key: &PrivateKey) -> bool {
+        self.meta_state(key) == MetaCheck::Missing
+            && self.file.secrets.values().all(|i| i.sig.is_none())
+    }
+
+    /// Closes an item to agents without the vault key: every field is
+    /// wrapped once more ([`crypto::close_field`]) under a new item id, so
+    /// restoring the old `agents` line (or signature) does not reopen it.
+    /// The next unlock reseals the fields as closed.
+    pub fn close_item(&mut self, name: &str) -> Result<()> {
         let public = self.public_key()?;
         let vault_id = self.file.vault_id.clone();
         let item = self
@@ -499,30 +657,98 @@ impl Vault {
             .secrets
             .get_mut(name)
             .ok_or_else(|| anyhow!("no item named {name:?}"))?;
-        if item.id.is_empty() {
-            item.id = new_item_id();
+        // Closed fields stay closed whatever is declared.
+        if !item.fields.values().all(|s| crypto::is_closed_field(s)) {
+            let new_id = new_item_id();
+            for (field, sealed) in item.fields.iter_mut() {
+                *sealed =
+                    crypto::close_field(&public, &vault_id, &new_id, field, &item.id, sealed)?;
+            }
+            item.id = new_id;
         }
-        let mut fields = BTreeMap::new();
-        for (field, sealed) in &item.fields {
-            let opened = open_sealed(key, &public, &vault_id, name, item, field, sealed)
-                .with_context(|| format!("{name}.{field}"))?;
-            fields.insert(
-                field.clone(),
-                crypto::seal_field(
-                    &public,
-                    &vault_id,
-                    &item.id,
-                    field,
-                    access.as_str(),
-                    opened.value.as_slice(),
-                )?,
-            );
-        }
-        item.fields = fields;
-        item.agents = (access != item.kind.default_agents()).then_some(access);
+        item.agents =
+            (item.kind.default_agents() != AgentAccess::None).then_some(AgentAccess::None);
         Ok(())
     }
 
+    /// The vault metadata the vault key file vouches for: key, scope,
+    /// owners and everyone who can open it. Labels and the name are left
+    /// out (they change nothing about access).
+    fn meta_parts(&self) -> Vec<String> {
+        let f = &self.file;
+        let mut parts = vec![
+            "vault".to_owned(),
+            f.vault_id.clone(),
+            f.public_key.clone(),
+            f.scope.map_or("", Scope::as_str).to_owned(),
+            format!("owners {}", f.owners.len()),
+        ];
+        parts.extend(f.owners.iter().cloned());
+        let mut passkeys: Vec<&PasskeyEntry> = f.passkeys.iter().collect();
+        passkeys.sort_by(|a, b| a.credential_id.cmp(&b.credential_id));
+        parts.push(format!("passkeys {}", passkeys.len()));
+        for p in passkeys {
+            parts.push(p.credential_id.clone());
+            parts.push(p.prf_salt.clone());
+            parts.push(p.recipient.clone().unwrap_or_default());
+            parts.push(p.owner.clone().unwrap_or_default());
+        }
+        let mut recovery: Vec<&str> = f.recovery.iter().map(|r| r.recipient.as_str()).collect();
+        recovery.sort_unstable();
+        parts.push(format!("recovery {}", recovery.len()));
+        parts.extend(recovery.into_iter().map(str::to_owned));
+        parts
+    }
+
+    fn meta_digest(&self) -> [u8; crypto::DIGEST_LEN] {
+        let parts = self.meta_parts();
+        let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+        crypto::meta_digest(&refs)
+    }
+
+    /// Whether the vault metadata matches the digest in the vault key file.
+    /// Only `Valid` lets the daemon re-encrypt the vault key on its own: a
+    /// recipient added by editing the file would otherwise get the key.
+    pub fn meta_state(&self, key: &PrivateKey) -> MetaCheck {
+        let Some(armored) = self.file.vault_key.as_deref() else {
+            return MetaCheck::Missing;
+        };
+        match crypto::vault_key_digest(armored, key) {
+            None => MetaCheck::Missing,
+            Some(d) if d == self.meta_digest() => MetaCheck::Valid,
+            Some(_) => MetaCheck::Invalid,
+        }
+    }
+
+    /// Scope and owners hold: a private vault has one owner and opens only
+    /// with that owner's passkeys; in a shared vault with owners, every
+    /// passkey with an owner belongs to one of them.
+    pub fn check_owners(&self) -> Result<()> {
+        let f = &self.file;
+        for o in &f.owners {
+            if !valid_owner(o) {
+                bail!("owners: at most 64 printable characters each");
+            }
+        }
+        if f.scope == Some(Scope::Private) && f.owners.len() != 1 {
+            bail!("a private vault has exactly one owner");
+        }
+        if f.owners.is_empty() {
+            return Ok(());
+        }
+        for p in &f.passkeys {
+            if let Some(o) = &p.owner {
+                if !f.owners.contains(o) {
+                    bail!(
+                        "passkey \"{}\" belongs to {o}, who is not an owner of vault {}",
+                        p.label,
+                        f.name
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
     pub fn passkey(&self, credential_id: &str) -> Option<&PasskeyEntry> {
         self.file
             .passkeys
@@ -545,17 +771,19 @@ impl Vault {
             .collect()
     }
 
-    /// Re-encrypts the vault key file to the current recipients.
+    /// Re-encrypts the vault key file to the current recipients, with the
+    /// digest of the current metadata. Only after a person confirmed it or
+    /// [`Vault::meta_state`] was `Valid` before the change.
     pub fn reseal_vault_key(&mut self, key: &PrivateKey) -> Result<()> {
         let recipients = self.recipients();
+        let digest = self.meta_digest();
         self.file.vault_key = if recipients.is_empty() {
             None
         } else {
-            Some(crypto::seal_vault_key(key, &recipients)?)
+            Some(crypto::seal_vault_key(key, &recipients, &digest)?)
         };
         Ok(())
     }
-
     /// Unlocks with a passkey's PRF output (v2 recipient or v1 wrapped key).
     pub fn unlock_with_passkey(&self, credential_id: &str, prf: &[u8]) -> Result<PrivateKey> {
         let pk = self
@@ -592,71 +820,34 @@ impl Vault {
     }
 
     /// Brings everything the unlocked `key` can reach up to date: item ids,
-    /// `ap3:` fields, the passkey `credential_id` (just used with `prf`)
-    /// from a wrapped key to a recipient, and the vault key file. Returns
-    /// whether anything changed.
+    /// `ap3:` fields and signatures ([`Vault::settle_item`]), the passkey
+    /// `credential_id` (just used with `prf`) from a wrapped key to a
+    /// recipient, and the vault key file. Returns whether anything changed.
     ///
-    /// `ap1:`/`ap2:` fields are resealed with the declared agent access:
-    /// the one time the plain-text declaration is trusted. `ap3:` fields
-    /// declared closed but sealed open are closed; the reverse never happens
-    /// here (see [`Vault::reseal_item`]).
+    /// The vault key file is only re-encrypted when its metadata digest is
+    /// valid (or for a version 1 file that has nothing but wrapped keys):
+    /// otherwise the recipients in the file are unverified and a person
+    /// accepts them first (`agentpass verify --accept`).
     pub fn upgrade(&mut self, key: &PrivateKey, passkey: Option<(&str, &[u8])>) -> Result<bool> {
-        let public = self.public_key()?;
-        let vault_id = self.file.vault_id.clone();
-        let mut changed = false;
-        for (name, item) in self.file.secrets.iter_mut() {
-            if item.id.is_empty() {
-                item.id = new_item_id();
-                changed = true;
-            }
-            let declared = item.agent_access();
-            let mut resealed = Vec::new();
-            for (field, sealed) in &item.fields {
-                let stale = !crypto::is_v3_field(sealed)
-                    || (declared == AgentAccess::None
-                        && crypto::open_field(
-                            key, &public, &vault_id, &item.id, field, "none", sealed,
-                        )
-                        .is_err());
-                if !stale {
-                    continue;
-                }
-                let opened = open_sealed(key, &public, &vault_id, name, item, field, sealed)
-                    .with_context(|| format!("{name}.{field}"))?;
-                resealed.push((
-                    field.clone(),
-                    crypto::seal_field(
-                        &public,
-                        &vault_id,
-                        &item.id,
-                        field,
-                        declared.as_str(),
-                        opened.value.as_slice(),
-                    )?,
-                ));
-            }
-            for (field, sealed) in resealed {
-                item.fields.insert(field, sealed);
-                changed = true;
-            }
-        }
-        let mut recipients_changed = false;
+        let state = self.meta_state(key);
+        let mut changed = self.settle(key)?;
         if let Some((credential_id, prf)) = passkey {
-            if let Some(pk) = self
+            let only_wrapped = self.file.vault_key.is_none()
+                && self.file.recovery.is_empty()
+                && self.file.passkeys.iter().all(|p| p.recipient.is_none());
+            let legacy = self
                 .file
                 .passkeys
-                .iter_mut()
-                .find(|p| p.credential_id == credential_id && p.recipient.is_none())
-            {
+                .iter()
+                .position(|p| p.credential_id == credential_id && p.recipient.is_none());
+            if let (Some(i), true) = (legacy, state == MetaCheck::Valid || only_wrapped) {
                 let identity = crypto::passkey_identity(prf, credential_id)?;
+                let pk = &mut self.file.passkeys[i];
                 pk.recipient = Some(identity.to_public().to_string());
                 pk.wrapped_private_key = None;
-                recipients_changed = true;
+                self.reseal_vault_key(key)?;
+                changed = true;
             }
-        }
-        if recipients_changed || (self.file.vault_key.is_none() && !self.recipients().is_empty()) {
-            self.reseal_vault_key(key)?;
-            changed = true;
         }
         if self.file.version != VERSION {
             self.file.version = VERSION;
@@ -669,6 +860,7 @@ impl Vault {
     /// and the vault key file to the current recipients. Run after removing
     /// a passkey or paper key so it cannot open new versions of the file.
     /// Older copies (e.g. in git history) stay readable with the old key.
+    /// Signed items are signed again with the new key.
     pub fn rotate(&mut self, old: &PrivateKey) -> Result<PrivateKey> {
         if let Some(pk) = self.legacy_passkeys().next() {
             bail!(
@@ -686,27 +878,25 @@ impl Vault {
         let vault_id = self.file.vault_id.clone();
         let mut items = self.file.secrets.clone();
         for (name, item) in items.iter_mut() {
+            let opened = open_all(old, &old_public, &vault_id, name, item)?;
+            let seals: Vec<Seal> = opened.iter().map(|(_, _, s)| s.clone()).collect();
+            let check = item_check(old, &vault_id, item, &seals);
+            let open = item.agent_access() == AgentAccess::Use
+                && check != MetaCheck::Invalid
+                && seals.iter().all(|s| *s == Seal::Sealed(AgentAccess::Use));
+            let access = if open {
+                AgentAccess::Use
+            } else {
+                AgentAccess::None
+            };
             if item.id.is_empty() {
                 item.id = new_item_id();
             }
-            let access = effective_access(old, &old_public, &vault_id, name, item)?;
-            let mut fields = BTreeMap::new();
-            for (field, sealed) in &item.fields {
-                let opened = open_sealed(old, &old_public, &vault_id, name, item, field, sealed)
-                    .with_context(|| format!("{name}.{field}"))?;
-                fields.insert(
-                    field.clone(),
-                    crypto::seal_field(
-                        &new_public,
-                        &vault_id,
-                        &item.id,
-                        field,
-                        access.as_str(),
-                        opened.value.as_slice(),
-                    )?,
-                );
+            reseal_fields(&new_public, &vault_id, item, &opened, access, true)?;
+            item.sig = None;
+            if check == MetaCheck::Valid {
+                sign_item(&new, &vault_id, item);
             }
-            item.fields = fields;
         }
         self.file.secrets = items;
         self.file.public_key = crypto::b64(&new_public);
@@ -716,6 +906,219 @@ impl Vault {
     }
 }
 
+/// How a field is sealed: what it says about agent access.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Seal {
+    /// `ap1:`/`ap2:`: no access bound in (version 1 and early version 2).
+    Legacy,
+    /// `ap3:` with the access bound in.
+    Sealed(AgentAccess),
+    /// Closed while the vault was locked ([`Vault::close_item`]);
+    /// `signed_id` is the item id its signature was made for.
+    Closed { signed_id: String },
+}
+
+/// Whether metadata carries a signature made with the vault key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetaCheck {
+    Valid,
+    /// Never signed: written before signatures existed, or (for an item)
+    /// created without the vault key.
+    Missing,
+    /// Changed without the vault key since it was signed.
+    Invalid,
+}
+
+/// How often an item may be closed while locked before it has to be
+/// unlocked once (each close wraps its fields again).
+const MAX_CLOSED_DEPTH: usize = 8;
+
+/// The parts of an item its signature covers. The name is not among them:
+/// fields are bound to the item id, so renaming needs no key.
+fn item_parts<'a>(
+    vault_id: &'a str,
+    item_id: &'a str,
+    item: &'a Item,
+    agents: AgentAccess,
+) -> [&'a str; 7] {
+    [
+        "item",
+        vault_id,
+        item_id,
+        item.kind.as_str(),
+        item.url.as_deref().unwrap_or(""),
+        item.username.as_deref().unwrap_or(""),
+        agents.as_str(),
+    ]
+}
+
+/// Checks an item's signature against its current id.
+fn item_sig(key: &PrivateKey, vault_id: &str, item: &Item) -> MetaCheck {
+    match &item.sig {
+        None => MetaCheck::Missing,
+        Some(sig) => {
+            let parts = item_parts(vault_id, &item.id, item, item.agent_access());
+            if crypto::verify_meta_mac(key, &parts, sig) {
+                MetaCheck::Valid
+            } else {
+                MetaCheck::Invalid
+            }
+        }
+    }
+}
+
+/// Like [`item_sig`], and for an item closed while locked (every field
+/// [`Seal::Closed`]) also against the id it had when it was signed: closing
+/// gives an item a new id but leaves its signature.
+fn item_check(key: &PrivateKey, vault_id: &str, item: &Item, seals: &[Seal]) -> MetaCheck {
+    let check = item_sig(key, vault_id, item);
+    if check == MetaCheck::Valid || seals.is_empty() {
+        return check;
+    }
+    let Seal::Closed { signed_id } = &seals[0] else {
+        return check;
+    };
+    let Some(sig) = &item.sig else {
+        return check;
+    };
+    let same = seals
+        .iter()
+        .all(|s| matches!(s, Seal::Closed { signed_id: i } if i == signed_id));
+    let signed = same
+        && [AgentAccess::Use, AgentAccess::None]
+            .into_iter()
+            .any(|a| crypto::verify_meta_mac(key, &item_parts(vault_id, signed_id, item, a), sig));
+    if signed {
+        MetaCheck::Valid
+    } else {
+        check
+    }
+}
+
+fn sign_item(key: &PrivateKey, vault_id: &str, item: &mut Item) {
+    let parts = item_parts(vault_id, &item.id, item, item.agent_access());
+    item.sig = Some(crypto::meta_mac(key, &parts));
+}
+
+/// Decrypts a sealed field and tells how it is sealed. `item_id` and
+/// `declared` are the item's; a closed field carries its earlier id inside.
+#[allow(clippy::too_many_arguments)]
+fn open_raw(
+    key: &PrivateKey,
+    public: &[u8; KEY_LEN],
+    vault_id: &str,
+    name: &str,
+    item_id: &str,
+    declared: AgentAccess,
+    field: &str,
+    sealed: &str,
+    depth: usize,
+) -> Result<(SecureBuf, Seal), crypto::CryptoError> {
+    if crypto::is_closed_field(sealed) {
+        if depth >= MAX_CLOSED_DEPTH {
+            return Err(crypto::CryptoError::Malformed);
+        }
+        let (old_id, inner) =
+            crypto::open_closed_field(key, public, vault_id, item_id, field, sealed)?;
+        let (value, seal) = open_raw(
+            key,
+            public,
+            vault_id,
+            name,
+            &old_id,
+            declared,
+            field,
+            &inner,
+            depth + 1,
+        )?;
+        let signed_id = match seal {
+            Seal::Closed { signed_id } => signed_id,
+            _ => old_id,
+        };
+        return Ok((value, Seal::Closed { signed_id }));
+    }
+    if crypto::is_v1_value(sealed) {
+        return crypto::open_value(key, public, vault_id, name, sealed).map(|v| (v, Seal::Legacy));
+    }
+    if !crypto::is_v3_field(sealed) {
+        return crypto::open_field_v2(key, public, vault_id, item_id, field, sealed)
+            .map(|v| (v, Seal::Legacy));
+    }
+    match crypto::open_field(
+        key,
+        public,
+        vault_id,
+        item_id,
+        field,
+        declared.as_str(),
+        sealed,
+    ) {
+        Ok(value) => Ok((value, Seal::Sealed(declared))),
+        Err(first) => {
+            let other = declared.other();
+            crypto::open_field(
+                key,
+                public,
+                vault_id,
+                item_id,
+                field,
+                other.as_str(),
+                sealed,
+            )
+            .map(|v| (v, Seal::Sealed(other)))
+            .map_err(|_| first)
+        }
+    }
+}
+
+/// Every field of `item`, decrypted, with how it is sealed.
+fn open_all(
+    key: &PrivateKey,
+    public: &[u8; KEY_LEN],
+    vault_id: &str,
+    name: &str,
+    item: &Item,
+) -> Result<Vec<(String, SecureBuf, Seal)>> {
+    let declared = item.agent_access();
+    item.fields
+        .iter()
+        .map(|(field, sealed)| {
+            let (value, seal) = open_raw(
+                key, public, vault_id, name, &item.id, declared, field, sealed, 0,
+            )
+            .with_context(|| format!("{name}.{field}"))?;
+            Ok((field.clone(), value, seal))
+        })
+        .collect()
+}
+
+/// Seals every field again for `access` under `item.id` (where it is not
+/// sealed like that already) and declares `access`.
+fn reseal_fields(
+    public: &[u8; KEY_LEN],
+    vault_id: &str,
+    item: &mut Item,
+    opened: &[(String, SecureBuf, Seal)],
+    access: AgentAccess,
+    force: bool,
+) -> Result<()> {
+    for (field, value, seal) in opened {
+        if !force && *seal == Seal::Sealed(access) {
+            continue;
+        }
+        let sealed = crypto::seal_field(
+            public,
+            vault_id,
+            &item.id,
+            field,
+            access.as_str(),
+            value.as_slice(),
+        )?;
+        item.fields.insert(field.clone(), sealed);
+    }
+    item.agents = (access != item.kind.default_agents()).then_some(access);
+    Ok(())
+}
 /// A decrypted field and what agents may do with it.
 pub struct Opened {
     pub value: SecureBuf,
@@ -735,37 +1138,21 @@ pub(crate) fn open_sealed(
     field: &str,
     sealed: &str,
 ) -> Result<Opened, crypto::CryptoError> {
-    let closed = |value| Opened {
-        value,
-        access: AgentAccess::None,
-    };
-    if crypto::is_v1_value(sealed) {
-        return crypto::open_value(key, public, vault_id, name, sealed).map(closed);
-    }
-    if !crypto::is_v3_field(sealed) {
-        return crypto::open_field_v2(key, public, vault_id, &item.id, field, sealed).map(closed);
-    }
     let declared = item.agent_access();
-    match crypto::open_field(
-        key,
-        public,
-        vault_id,
-        &item.id,
-        field,
-        declared.as_str(),
-        sealed,
-    ) {
-        Ok(value) => Ok(Opened {
-            value,
-            access: declared,
-        }),
-        Err(first) => {
-            let other = declared.other().as_str();
-            crypto::open_field(key, public, vault_id, &item.id, field, other, sealed)
-                .map(closed)
-                .map_err(|_| first)
-        }
-    }
+    let (value, seal) = open_raw(
+        key, public, vault_id, name, &item.id, declared, field, sealed, 0,
+    )?;
+    let open = declared == AgentAccess::Use
+        && seal == Seal::Sealed(AgentAccess::Use)
+        && item_sig(key, vault_id, item) != MetaCheck::Invalid;
+    Ok(Opened {
+        value,
+        access: if open {
+            AgentAccess::Use
+        } else {
+            AgentAccess::None
+        },
+    })
 }
 
 /// [`AgentAccess::Use`] only if `item` declares it and every field opens
@@ -1032,6 +1419,11 @@ pub fn new_vault_path(explicit: Option<&Path>) -> Result<PathBuf> {
     absolute(&p)
 }
 
+/// Owner handles: 1 to 64 characters, no control characters.
+pub fn valid_owner(owner: &str) -> bool {
+    !owner.is_empty() && owner.chars().count() <= 64 && !owner.chars().any(char::is_control)
+}
+
 /// Secret names: `/`-separated segments (folders), e.g. `production/DB_PASSWORD`.
 /// Each segment uses letters, digits, `_`, `.` and `-` and must not start
 /// with `.` or `-`.
@@ -1073,6 +1465,7 @@ mod tests {
             prf_salt: "salt".into(),
             recipient: Some(recipient),
             wrapped_private_key: None,
+            owner: None,
             created: None,
         });
         let path = dir.join(DEFAULT_FILE);
@@ -1474,5 +1867,199 @@ mod tests {
         ] {
             assert!(validate_key_name(bad).is_err(), "{bad}");
         }
+    }
+
+    fn access(v: &Vault, key: &PrivateKey, name: &str, field: &str) -> AgentAccess {
+        v.open_field(key, name, field).unwrap().access
+    }
+
+    fn login(v: &mut Vault, name: &str) {
+        v.set_meta(
+            name,
+            ItemMeta {
+                kind: Some(ItemType::Login),
+                url: Some("https://example.com".into()),
+                username: Some("me".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        v.set_field(name, "password", b"pw").unwrap();
+    }
+
+    #[test]
+    fn item_metadata_is_signed_and_edits_by_hand_close_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut v, key) = new_vault(dir.path());
+        login(&mut v, "site");
+        // Stored without the key: open as declared, signed at the next unlock.
+        assert_eq!(access(&v, &key, "site", "password"), AgentAccess::Use);
+        assert_eq!(v.item_status(&key, "site").unwrap(), MetaCheck::Missing);
+        assert!(!v.trusts_declared(&key));
+        v.settle(&key).unwrap();
+        assert_eq!(v.item_status(&key, "site").unwrap(), MetaCheck::Valid);
+        assert!(v.unverified(&key).unwrap().is_empty());
+        assert!(!v.settle(&key).unwrap(), "settling twice changes nothing");
+
+        // Pointing the login at another site by editing the file.
+        let signed = v.file.secrets["site"].clone();
+        v.file.secrets.get_mut("site").unwrap().url = Some("https://evil.example".into());
+        assert_eq!(v.item_status(&key, "site").unwrap(), MetaCheck::Invalid);
+        assert_eq!(access(&v, &key, "site", "password"), AgentAccess::None);
+        v.settle(&key).unwrap();
+        assert_eq!(access(&v, &key, "site", "password"), AgentAccess::None);
+        assert_eq!(v.unverified(&key).unwrap(), vec!["site".to_owned()]);
+        // Restoring the old URL does not reopen it: the fields are closed now.
+        v.file.secrets.get_mut("site").unwrap().url = signed.url.clone();
+        assert_eq!(access(&v, &key, "site", "password"), AgentAccess::None);
+        // A person accepts it as it is now (closed), then opens it again.
+        v.accept_item(&key, "site").unwrap();
+        assert_eq!(v.item_status(&key, "site").unwrap(), MetaCheck::Valid);
+        assert_eq!(access(&v, &key, "site", "password"), AgentAccess::None);
+        v.reseal_item(&key, "site", AgentAccess::Use).unwrap();
+        assert_eq!(access(&v, &key, "site", "password"), AgentAccess::Use);
+        assert_eq!(open(&v, &key, "site", "password"), b"pw");
+    }
+
+    #[test]
+    fn values_stored_without_the_key_get_the_signed_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut v, key) = new_vault(dir.path());
+        login(&mut v, "site");
+        v.settle(&key).unwrap();
+        v.set_field("site", "otp", b"123").unwrap();
+        v.set_secret("site", b"pw2", None).unwrap();
+        assert_eq!(access(&v, &key, "site", "otp"), AgentAccess::Use);
+        assert_eq!(access(&v, &key, "site", "password"), AgentAccess::Use);
+        assert!(!v.settle(&key).unwrap());
+        // A card stays closed; declaring it open by hand opens nothing.
+        v.set_meta(
+            "card",
+            ItemMeta {
+                kind: Some(ItemType::Card),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        v.set_field("card", "number", b"4111").unwrap();
+        // A closed item stored without the key waits for a person: its URL
+        // and user name decide where a person's browser fills it in.
+        v.settle(&key).unwrap();
+        assert_eq!(v.unverified(&key).unwrap(), vec!["card".to_owned()]);
+        v.accept_item(&key, "card").unwrap();
+        assert_eq!(access(&v, &key, "card", "number"), AgentAccess::None);
+        v.file.secrets.get_mut("card").unwrap().agents = Some(AgentAccess::Use);
+        v.set_field("card", "cvc", b"123").unwrap();
+        assert_eq!(access(&v, &key, "card", "number"), AgentAccess::None);
+        assert_eq!(access(&v, &key, "card", "cvc"), AgentAccess::None);
+        // The unlock puts back what was signed.
+        v.settle(&key).unwrap();
+        assert_eq!(access(&v, &key, "card", "cvc"), AgentAccess::None);
+        assert!(v.unverified(&key).unwrap().is_empty());
+    }
+
+    #[test]
+    fn closing_while_locked_cannot_be_undone_by_editing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut v, key) = new_vault(dir.path());
+        login(&mut v, "site");
+        v.settle(&key).unwrap();
+        let open_item = v.file.secrets["site"].clone();
+        v.set_meta(
+            "site",
+            ItemMeta {
+                agents: Some(AgentAccess::None),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        v.close_item("site").unwrap();
+        let closed = v.file.secrets["site"].clone();
+        assert_ne!(closed.id, open_item.id);
+        assert_eq!(access(&v, &key, "site", "password"), AgentAccess::None);
+        // Restoring the `agents` line and the signature by hand.
+        v.file.secrets.get_mut("site").unwrap().agents = open_item.agents;
+        assert_eq!(access(&v, &key, "site", "password"), AgentAccess::None);
+        // ... and the old id: the fields no longer open under it.
+        v.file.secrets.get_mut("site").unwrap().id = open_item.id.clone();
+        assert!(v.open_field(&key, "site", "password").is_err());
+        // The unlock reseals it as closed and keeps it signed.
+        v.file.secrets.insert("site".into(), closed);
+        assert_eq!(v.item_status(&key, "site").unwrap(), MetaCheck::Valid);
+        v.settle(&key).unwrap();
+        assert_eq!(v.item_status(&key, "site").unwrap(), MetaCheck::Valid);
+        assert_eq!(v.effective_access(&key, "site").unwrap(), AgentAccess::None);
+        assert_eq!(open(&v, &key, "site", "password"), b"pw");
+        assert!(!v.file.secrets["site"]
+            .fields
+            .values()
+            .any(|f| crypto::is_closed_field(f)));
+    }
+
+    #[test]
+    fn vault_key_file_vouches_for_recipients_scope_and_owners() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut v, key) = new_vault(dir.path());
+        assert_eq!(v.meta_state(&key), MetaCheck::Valid);
+        // A paper key added by editing the file.
+        let stranger = age::x25519::Identity::generate();
+        v.file.recovery.push(RecoveryEntry {
+            label: "mine".into(),
+            recipient: stranger.to_public().to_string(),
+            created: None,
+        });
+        assert_eq!(v.meta_state(&key), MetaCheck::Invalid);
+        assert!(!v.trusts_declared(&key));
+        // Upgrading does not re-encrypt the key to it.
+        v.upgrade(&key, None).unwrap();
+        assert!(v.unlock_with_identity(&stranger).is_err());
+        v.file.recovery.clear();
+        assert_eq!(v.meta_state(&key), MetaCheck::Valid);
+        // Scope, owners and passkey owners are covered; labels are not.
+        v.file.passkeys[0].label = "renamed".into();
+        assert_eq!(v.meta_state(&key), MetaCheck::Valid);
+        v.file.owners = vec!["philipp".into()];
+        assert_eq!(v.meta_state(&key), MetaCheck::Invalid);
+        v.reseal_vault_key(&key).unwrap();
+        v.file.passkeys[0].owner = Some("philipp".into());
+        assert_eq!(v.meta_state(&key), MetaCheck::Invalid);
+        v.reseal_vault_key(&key).unwrap();
+        v.file.scope = Some(Scope::Private);
+        assert_eq!(v.meta_state(&key), MetaCheck::Invalid);
+    }
+
+    #[test]
+    fn owners_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut v, _) = new_vault(dir.path());
+        v.check_owners().unwrap();
+        v.file.scope = Some(Scope::Private);
+        assert!(v.check_owners().is_err(), "private without owner");
+        v.file.owners = vec!["leonard".into()];
+        v.check_owners().unwrap();
+        v.file.passkeys[0].owner = Some("philipp".into());
+        assert!(v.check_owners().is_err(), "a stranger's passkey");
+        v.file.scope = Some(Scope::Shared);
+        assert!(v.check_owners().is_err());
+        v.file.owners.push("philipp".into());
+        v.check_owners().unwrap();
+        v.file.scope = Some(Scope::Private);
+        assert!(v.check_owners().is_err(), "private with two owners");
+    }
+
+    #[test]
+    fn rotation_keeps_signatures_only_where_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut v, key) = new_vault(dir.path());
+        login(&mut v, "good");
+        login(&mut v, "bad");
+        v.settle(&key).unwrap();
+        v.file.secrets.get_mut("bad").unwrap().username = Some("other".into());
+        let new = v.rotate(&key).unwrap();
+        assert_eq!(v.item_status(&new, "good").unwrap(), MetaCheck::Valid);
+        assert_eq!(access(&v, &new, "good", "password"), AgentAccess::Use);
+        assert_ne!(v.item_status(&new, "bad").unwrap(), MetaCheck::Valid);
+        assert_eq!(access(&v, &new, "bad", "password"), AgentAccess::None);
+        assert_eq!(v.meta_state(&new), MetaCheck::Valid);
     }
 }

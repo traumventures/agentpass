@@ -64,6 +64,7 @@ enum FlowKind {
     /// `key` comes from the confirmation that allowed the enrollment.
     Enroll {
         vault_id: String,
+        owner: Option<String>,
         label: String,
         user_id: [u8; 16],
         prf_salt: [u8; 32],
@@ -380,11 +381,17 @@ impl Daemon {
             } => {
                 let v = load_vault(&vault_path)?;
                 self.reap();
-                let key = self
-                    .take_grant(grant.as_deref(), v.id(), |a| *a == ConfirmAction::Enroll)?
+                let (key, action) = self
+                    .take_grant(grant.as_deref(), v.id(), |a| {
+                        matches!(a, ConfirmAction::Enroll { .. })
+                    })?
                     .ok_or_else(|| confirm_fail("enrolling a passkey"))?;
+                let ConfirmAction::Enroll { owner } = action else {
+                    unreachable!("take_grant checked the action");
+                };
                 let kind = FlowKind::Enroll {
                     vault_id: v.id().to_owned(),
+                    owner,
                     label: sanitize_label(label, &format!("Passkey {}", v.file.passkeys.len() + 1)),
                     user_id: crypto::random_bytes()?,
                     prf_salt: crypto::random_bytes()?,
@@ -545,6 +552,39 @@ impl Daemon {
                 log!("renamed {n} secret(s) in vault {}", v.name());
                 Ok((Response::Ok, None))
             }
+            Request::Verify { vault_path } => {
+                let v = load_vault(&vault_path)?;
+                self.reap();
+                let st = self.lock_state();
+                let u = st.unlocked.get(v.id()).ok_or_else(|| locked_fail(&v))?;
+                let unverified = v
+                    .unverified(&u.key)
+                    .map_err(|e| Fail::internal(format!("{e:#}")))?;
+                Ok((
+                    Response::Verified {
+                        vault_signed: v.meta_state(&u.key) == vault::MetaCheck::Valid,
+                        unverified,
+                    },
+                    None,
+                ))
+            }
+            Request::Settle { vault_path } => {
+                let path = load_vault(&vault_path)?.path;
+                self.reap();
+                let st = self.lock_state();
+                let _guard = vault::lock_for_update(&path)?;
+                let mut v = load_vault(&path)?;
+                let Some(u) = st.unlocked.get(v.id()) else {
+                    return Ok((Response::Ok, None));
+                };
+                if v.settle(&u.key)
+                    .map_err(|e| Fail::internal(format!("{e:#}")))?
+                {
+                    drop(st);
+                    v.save()?;
+                }
+                Ok((Response::Ok, None))
+            }
             Request::Confirm { vault_path, action } => {
                 let v = load_vault(&vault_path)?;
                 if v.file.passkeys.is_empty() {
@@ -640,7 +680,7 @@ impl Daemon {
         grant: Option<&str>,
         vault_id: &str,
         fits: impl Fn(&ConfirmAction) -> bool,
-    ) -> Result<Option<PrivateKey>, Fail> {
+    ) -> Result<Option<(PrivateKey, ConfirmAction)>, Fail> {
         let Some(id) = grant else {
             return Ok(None);
         };
@@ -654,7 +694,7 @@ impl Daemon {
                 ))
             }
         }
-        Ok(st.grants.remove(id).map(|g| g.key))
+        Ok(st.grants.remove(id).map(|g| (g.key, g.action)))
     }
 
     // ---- web UI side -------------------------------------------------------
@@ -1085,11 +1125,93 @@ fn describe(v: &Vault, action: &ConfirmAction) -> (String, Option<String>) {
             },
             Some("Every secret is re-encrypted to a new vault key.".into()),
         ),
-        ConfirmAction::Enroll => (
-            format!("Add another passkey to vault {name}"),
+        ConfirmAction::Enroll { owner } => (
+            match owner {
+                Some(o) => format!("Add a passkey for {o} to vault {name}"),
+                None => format!("Add another passkey to vault {name}"),
+            },
             Some("The next page registers it; it opens the vault like your own.".into()),
         ),
+        ConfirmAction::AcceptVault => (
+            format!("Accept who can open vault {name}"),
+            Some(describe_vault(v)),
+        ),
+        ConfirmAction::AcceptItems { keys } => (
+            if keys.is_empty() {
+                format!("Accept the unverified items of vault {name}")
+            } else {
+                format!("Accept {} item(s) of vault {name}", keys.len())
+            },
+            Some(describe_items(v, keys)),
+        ),
     }
+}
+
+/// Everything the vault key file will vouch for after `AcceptVault`.
+fn describe_vault(v: &Vault) -> String {
+    let f = &v.file;
+    let mut out = format!(
+        "Scope: {}. Owners: {}.",
+        f.scope.map_or("not set", |s| s.as_str()),
+        if f.owners.is_empty() {
+            "none".to_owned()
+        } else {
+            f.owners.join(", ")
+        }
+    );
+    for p in &f.passkeys {
+        out.push_str(&format!(
+            " Passkey \"{}\" ({}…){}.",
+            p.label,
+            p.credential_id.chars().take(8).collect::<String>(),
+            p.owner
+                .as_deref()
+                .map(|o| format!(" of {o}"))
+                .unwrap_or_default()
+        ));
+    }
+    for r in &f.recovery {
+        out.push_str(&format!(
+            " Paper key \"{}\" ({}…).",
+            r.label,
+            r.recipient.chars().take(16).collect::<String>()
+        ));
+    }
+    out.push_str(" Each of these can open every secret in the vault.");
+    out
+}
+
+/// The metadata `AcceptItems` signs; values are never shown.
+fn describe_items(v: &Vault, keys: &[String]) -> String {
+    if keys.is_empty() {
+        return "Every item whose type, URL, user name or agent access is not signed yet is accepted \
+                as it is now; those declared for agents can then be used by them. \
+                `agentpass verify` lists them."
+            .to_owned();
+    }
+    let mut parts = Vec::new();
+    for k in keys.iter().take(20) {
+        let Some(item) = v.file.secrets.get(k) else {
+            continue;
+        };
+        let mut s = format!("{k} ({}", item.kind.as_str());
+        if let Some(u) = &item.url {
+            s.push_str(&format!(", {u}"));
+        }
+        if let Some(u) = &item.username {
+            s.push_str(&format!(", {u}"));
+        }
+        if item.agent_access() == AgentAccess::Use {
+            s.push_str(", agents can use it");
+        }
+        s.push(')');
+        parts.push(s);
+    }
+    let mut out = parts.join("; ");
+    if keys.len() > 20 {
+        out.push_str(&format!("; and {} more", keys.len() - 20));
+    }
+    out
 }
 
 /// Rejects an action that cannot succeed before a person is asked.
@@ -1125,7 +1247,30 @@ fn check_action(v: &Vault, action: &ConfirmAction) -> Result<(), Fail> {
         ConfirmAction::RemoveKey { passkey, recovery } => {
             find_key(v, passkey.as_deref(), recovery.as_deref())?;
         }
-        ConfirmAction::Export | ConfirmAction::Enroll => {}
+        ConfirmAction::Enroll { owner } => {
+            if let Some(o) = owner {
+                if !vault::valid_owner(o) {
+                    return Err(Fail::invalid("owner: at most 64 printable characters"));
+                }
+                if !v.file.owners.contains(o) {
+                    return Err(Fail::invalid(format!(
+                        "{o} is not an owner of vault {}; add them with `agentpass name --owner` first",
+                        v.name()
+                    )));
+                }
+            }
+        }
+        ConfirmAction::AcceptItems { keys } => {
+            for k in keys {
+                if !v.file.secrets.contains_key(k) {
+                    return Err(Fail::new(
+                        ErrorCode::NotFound,
+                        format!("no secret named {k:?} in {}", v.path.display()),
+                    ));
+                }
+            }
+        }
+        ConfirmAction::Export | ConfirmAction::AcceptVault => {}
     }
     Ok(())
 }
@@ -1186,7 +1331,10 @@ fn confirm(st: &mut State, token: &str, credential_id: &str, prf: &[u8]) -> Resu
     })?;
     let name = v.name();
     let message = match &action {
-        ConfirmAction::Reveal { .. } | ConfirmAction::Export | ConfirmAction::Enroll => {
+        ConfirmAction::Reveal { .. } | ConfirmAction::Export | ConfirmAction::Enroll { .. } => {
+            if matches!(action, ConfirmAction::Enroll { .. }) {
+                require_verified(&v, &key)?;
+            }
             st.grants.insert(
                 flow_id,
                 Grant {
@@ -1205,20 +1353,51 @@ fn confirm(st: &mut State, token: &str, credential_id: &str, prf: &[u8]) -> Resu
             format!("Agents can use {item} in vault {name} (confirmed with \"{label}\")")
         }
         ConfirmAction::VaultInfo { scope, owners } => {
+            require_verified(&v, &key)?;
             if let Some(s) = scope {
                 v.file.scope = Some(*s);
             }
             if !owners.is_empty() {
                 v.file.owners = owners.clone();
             }
+            v.check_owners()
+                .map_err(|e| Fail::invalid(format!("{e:#}")))?;
+            v.reseal_vault_key(&key)?;
             v.save()?;
             format!("Updated who vault {name} belongs to")
+        }
+        ConfirmAction::AcceptVault => {
+            v.check_owners()
+                .map_err(|e| Fail::invalid(format!("{e:#}")))?;
+            v.settle(&key)
+                .map_err(|e| Fail::internal(format!("{e:#}")))?;
+            v.reseal_vault_key(&key)?;
+            v.save()?;
+            format!("Accepted who can open vault {name} (confirmed with \"{label}\")")
+        }
+        ConfirmAction::AcceptItems { keys } => {
+            let keys = if keys.is_empty() {
+                v.unverified(&key)
+                    .map_err(|e| Fail::internal(format!("{e:#}")))?
+            } else {
+                keys.clone()
+            };
+            for item in &keys {
+                v.accept_item(&key, item)
+                    .map_err(|e| Fail::invalid(format!("{item}: {e:#}")))?;
+            }
+            v.save()?;
+            format!(
+                "Accepted {} item(s) in vault {name} (confirmed with \"{label}\")",
+                keys.len()
+            )
         }
         ConfirmAction::AddRecovery {
             label: l,
             recipient,
         } => {
             check_action(&v, &action)?;
+            require_verified(&v, &key)?;
             let l = sanitize_label(
                 Some(l.clone()),
                 &format!("Paper key {}", v.file.recovery.len() + 1),
@@ -1233,6 +1412,7 @@ fn confirm(st: &mut State, token: &str, credential_id: &str, prf: &[u8]) -> Resu
             format!("Added paper key \"{l}\" to vault {name}")
         }
         ConfirmAction::RemoveKey { passkey, recovery } => {
+            require_verified(&v, &key)?;
             let removed = match find_key(&v, passkey.as_deref(), recovery.as_deref())? {
                 (Some(i), _) => format!("passkey \"{}\"", v.file.passkeys.remove(i).label),
                 (_, Some(i)) => format!("paper key \"{}\"", v.file.recovery.remove(i).label),
@@ -1252,6 +1432,24 @@ fn confirm(st: &mut State, token: &str, credential_id: &str, prf: &[u8]) -> Resu
         }
     };
     Ok(Step::Finished(message, None))
+}
+
+/// Refuses to re-encrypt the vault key while the keys and owners in the
+/// file are not the ones signed into it: a recipient added by editing the
+/// file would otherwise get the vault key with the next change.
+fn require_verified(v: &Vault, key: &PrivateKey) -> Result<(), Fail> {
+    match v.meta_state(key) {
+        vault::MetaCheck::Valid => Ok(()),
+        vault::MetaCheck::Missing => Err(Fail::invalid(format!(
+            "vault {} has not been accepted with signed metadata yet; run `agentpass verify --accept` first",
+            v.name()
+        ))),
+        vault::MetaCheck::Invalid => Err(Fail::invalid(format!(
+            "the keys, scope or owners of vault {} were changed outside agentpass; \
+             check them with `agentpass verify` and accept them with `agentpass verify --accept`",
+            v.name()
+        ))),
+    }
 }
 
 fn confirm_fail(what: &str) -> Fail {
@@ -1289,6 +1487,10 @@ fn provide_secret(
         )));
     }
     v.set_secret(key, value.as_bytes(), Some(description.unwrap_or_default()))?;
+    if let Some(u) = st.unlocked.get(vault_id) {
+        v.settle(&u.key)
+            .map_err(|e| Fail::internal(format!("{e:#}")))?;
+    }
     v.save()?;
     Ok(Step::Finished(
         format!(
@@ -1394,6 +1596,7 @@ fn complete_registration(
                 recipient: Some(recipient),
                 wrapped_private_key: None,
                 created: Some(now_rfc3339()),
+                owner: None,
             });
             v.reseal_vault_key(&key)?;
             // Sanity check: the passkey must open what was just written.
@@ -1406,6 +1609,7 @@ fn complete_registration(
         }
         FlowKind::Enroll {
             vault_id,
+            owner,
             label: default_label,
             prf_salt,
             key,
@@ -1424,6 +1628,7 @@ fn complete_registration(
                     "the vault key changed since the enrollment was confirmed",
                 ));
             }
+            require_verified(&v, key)?;
             let label = sanitize_label(Some(label), default_label);
             v.file.passkeys.push(PasskeyEntry {
                 label: label.clone(),
@@ -1432,7 +1637,10 @@ fn complete_registration(
                 recipient: Some(recipient),
                 wrapped_private_key: None,
                 created: Some(now_rfc3339()),
+                owner: owner.clone(),
             });
+            v.check_owners()
+                .map_err(|e| Fail::invalid(format!("{e:#}")))?;
             v.reseal_vault_key(key)?;
             v.unlock_with_passkey(credential_id, prf)?;
             v.save()?;

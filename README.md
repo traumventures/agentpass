@@ -77,7 +77,8 @@ Set up agentpass (https://github.com/traumventures/agentpass) for me and show me
 | `get KEY [--field F] [--totp]` | Value to stdout, for piping (refuses a terminal unless `--reveal`; `--totp` prints the current one-time code) |
 | `run -e KEY -e NAME=KEY -- cmd` | Run `cmd` with secrets as env vars |
 | `lock [--all]` · `status` | Lock now · show state and time left |
-| `name [NEW] [--scope shared\|private] [--owner O]…` · `passkey add\|list\|remove` | Vault name and owner (scope and owners need a passkey in the browser) · backup passkeys (confirmed with an enrolled passkey) |
+| `name [NEW] [--scope shared\|private] [--owner O]…` · `passkey add [--owner O]\|list\|remove` | Vault name and owners (scope and owners need a passkey in the browser) · a second security key or a co-owner's passkey (confirmed with an enrolled passkey) |
+| `verify [--accept [KEY…]]` | Check that keys, scope, owners and every item's type, URL, user name and access are signed with the vault key; `--accept` takes over what was changed by hand (passkey in the browser) |
 | `recovery add\|list\|remove` · `unlock --paper-key` | Paper keys against lock-out (adding and removing need a passkey in the browser) · unlock with one (24 h) |
 | `export --keepass FILE.kdbx` | Emergency export of everything into a KeePass file with its own password (terminal only, confirmed with a passkey) |
 | `skill` · `init-skill` | Print · install the agent skill (Claude Code, Codex, Cursor, Copilot, Gemini CLI, OpenCode) |
@@ -100,6 +101,7 @@ version = 2
 vault_id = "01K7…"
 name = "my-project"
 scope = "shared"                         # or "private"
+owners = ["leonard", "philipp"]          # whose passkeys may open it
 public_key = "base64…"                   # X25519; every field is sealed to it
 vault_key = "-----BEGIN AGE ENCRYPTED FILE-----…"   # the private key, encrypted to every passkey and paper key
 
@@ -108,6 +110,7 @@ label = "YubiKey 5C"
 credential_id = "base64url…"
 prf_salt = "base64url…"
 recipient = "age1…"                      # derived from this passkey's PRF output
+owner = "leonard"
 
 [[recovery]]
 label = "Paper key 1"
@@ -124,8 +127,9 @@ type = "login"
 url = "https://github.com"
 username = "ops@example.com"
 labels = ["dev"]
-fields.password = "ap2:…"
-fields.totp = "ap2:…"
+fields.password = "ap3:…"
+fields.totp = "ap3:…"
+sig = "am1:…"                            # HMAC over type, URL, user name and access
 ```
 
 Version 1 files still load; the first unlock rewrites them as version 2 (values stay sealed, nothing is lost). Older agentpass binaries cannot read version 2 files: update every machine that uses the vault.
@@ -139,9 +143,12 @@ Version 1 files still load; the first unlock rewrites them as version 2 (values 
 - **Editor:** needs the passkey, but doesn't unlock the vault for agents; existing values are never sent to the page.
 - **Agents can't raise their own rights:** an agent runs as the same user, can write the vault file and can call every command. So whatever gives it more goes through a passkey confirmation in the browser, which only the person can give: opening an item to agents, scope and owners, adding or removing a passkey or paper key, revealing an item closed to agents, `export --keepass`. The page names the action; the daemon then acts with the key from that passkey (the vault need not be unlocked) or hands out a grant for five minutes (reveal, export, enroll). Closing an item works directly.
   - The access is sealed into each value: it is part of the associated data (`vault_id`, item id, field, access), so a value opens only with the access it was sealed with. Declaring `agents = "use"` in the file for a value sealed as `none` changes nothing. Values from before this (`ap1`/`ap2`) count as `none` until the next unlock reseals them with the declared access (a one-time migration).
-  - Closing an item through the file while the vault is locked only declares it; the next unlock reseals it as `none`. Until then an agent could undo the declaration and get back the old access, never more.
-  - `set` from the CLI seals with the declared access (it can't see how the other fields are sealed without the key); setting a new value into an item someone opened in the file thus opens that value. The editor in the browser uses the sealed access.
-  - Scope and owners are labels; until the metadata is signed, the confirmation is the only guard for them.
+  - `meta --agents none` closes an item at once, also while locked: every value is wrapped once more under a new item id, so putting the old `agents` line (or id, or signature) back does not reopen it. The next unlock reseals the values as `none`.
+  - **Signed metadata:** each item carries `sig`, an HMAC (key derived from the vault key) over vault id, item id, type, URL, user name and access; the vault key file carries a SHA-256 over vault id, public key, scope, owners, passkeys (with their owners) and paper keys. Names, labels and descriptions are not covered. A change by hand shows up: `agentpass verify` lists it, an unsigned item is closed to agents at the next unlock, and the daemon re-encrypts the vault key (new passkey, paper key, rotation) only while the vault metadata is signed, so a recipient added to the file never gets the key. A person takes changes over with `agentpass verify --accept` (passkey in the browser); `meta --url/--username/--type` on a stored item asks for it right away.
+  - Scope and owners hold: a private vault has exactly one owner and takes only that owner's passkeys; in a shared (company) vault every passkey with an owner belongs to one of the owners. So a co-owner's key opens the company vault, not a private one.
+  - Values stored without the key (`set`, `generate`, `import`) are sealed with the item's declared access: they are the writer's own values. A new item open to agents is signed at the next unlock; a new closed item (a card) stays unverified until a person accepts it, since its URL decides where a browser fills it in.
+  - Limits: for an item open to agents, an agent can change its URL or user name (it can read the value anyway). Putting back an entire older copy of the file (e.g. from git) restores that copy's state, including its access.
+  - Items of a vault from before signed metadata are signed on the first unlock as they are; its keys, scope and owners once with `agentpass verify --accept` (adding or removing a key asks for that first).
   - `unlock --paper-key` needs no passkey: it is the way back when the passkeys are lost, and the paper key opens the file offline anyway.
 - **Tested:** memory scans of the running daemon (key only in a locked no-dump page, gone after `lock`), ptrace/core-dump denial, browser E2E with a virtual PRF authenticator.
 

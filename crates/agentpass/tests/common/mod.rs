@@ -47,6 +47,7 @@ impl Sandbox {
                     .to_string(),
             ),
             wrapped_private_key: None,
+            owner: None,
             created: None,
         });
         let mut v = vault::Vault {

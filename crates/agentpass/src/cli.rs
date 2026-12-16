@@ -284,6 +284,20 @@ enum Command {
         #[arg(short, long)]
         description: Option<String>,
     },
+    /// Check that the vault's keys, scope, owners and every item's type,
+    /// URL, user name and agent access are signed with the vault key (they
+    /// are plain text in the file). Needs the vault unlocked. Unverified
+    /// items stay closed to agents.
+    Verify {
+        /// Accept what is unverified now, confirmed with a passkey: the
+        /// vault's keys and owners, and the named items (all unverified ones
+        /// if none are named).
+        #[arg(long)]
+        accept: bool,
+        /// Items to accept (with --accept).
+        #[arg(requires = "accept")]
+        keys: Vec<String>,
+    },
     /// Manage paper keys: printed keys that unlock the vault without a
     /// passkey, so a lost passkey does not lock you out.
     #[command(subcommand)]
@@ -331,10 +345,15 @@ enum Command {
 
 #[derive(Subcommand)]
 enum PasskeyCommand {
-    /// Register another passkey. An enrolled passkey confirms it first.
+    /// Register another passkey (a second security key, or a co-owner's).
+    /// An enrolled passkey confirms it first; the vault stays locked.
     Add {
         #[arg(long)]
         label: Option<String>,
+        /// Whose passkey it is: one of the vault's owners (`agentpass name
+        /// --owner`). A private vault takes only its owner's passkeys.
+        #[arg(long)]
+        owner: Option<String>,
         #[command(flatten)]
         browser: BrowserArgs,
     },
@@ -458,7 +477,20 @@ fn store_secret(
         }
     }
     v.save()?;
+    drop(_guard);
+    settle_if_unlocked(&v.path);
     Ok(Stored { item, replaced })
+}
+
+/// Lets a running daemon reseal and sign what was just stored without the
+/// key (a new field stays closed to agents until then). Best effort: while
+/// locked, the next unlock does it.
+fn settle_if_unlocked(path: &Path) {
+    if let Some(client) = Client::existing() {
+        let _ = client.request(&Request::Settle {
+            vault_path: path.to_owned(),
+        });
+    }
 }
 /// Keys inside folder `folder` (with or without a trailing `/`).
 fn folder_keys(v: &Vault, folder: &str) -> Vec<String> {
@@ -628,13 +660,28 @@ fn run(cli: Cli) -> Result<i32> {
             )
             .map(|_| EXIT_OK)
         }
-        Command::Passkey(PasskeyCommand::Add { label, browser }) => {
+        Command::Passkey(PasskeyCommand::Add {
+            label,
+            owner,
+            browser,
+        }) => {
             let v = locate(vault_arg)?;
+            if let Some(o) = &owner {
+                if !v.file.owners.contains(o) {
+                    return Err(exit(
+                        EXIT_USAGE,
+                        format!(
+                            "{o} is not an owner of vault {}; add them first with `agentpass name --owner`",
+                            v.name()
+                        ),
+                    ));
+                }
+            }
             let client = Client::connect_or_spawn()?;
             let grant = confirm_in_browser(
                 &client,
                 &v,
-                ConfirmAction::Enroll,
+                ConfirmAction::Enroll { owner },
                 "confirm with an enrolled passkey",
             )?;
             let resp = client.request(&Request::Enroll {
@@ -650,8 +697,16 @@ fn run(cli: Cli) -> Result<i32> {
                 let id = &p.credential_id;
                 let short = &id[..id.len().min(16)];
                 match &p.created {
-                    Some(c) => println!("{}\t{short}…\tadded {c}", p.label),
-                    None => println!("{}\t{short}…", p.label),
+                    Some(c) => println!(
+                        "{}\t{short}…\t{}\tadded {c}",
+                        p.label,
+                        p.owner.as_deref().unwrap_or("-")
+                    ),
+                    None => println!(
+                        "{}\t{short}…\t{}",
+                        p.label,
+                        p.owner.as_deref().unwrap_or("-")
+                    ),
                 }
             }
             Ok(EXIT_OK)
@@ -731,12 +786,22 @@ fn run(cli: Cli) -> Result<i32> {
                             "nothing to change; pass --type, --url, --username, --label, --agents or --description",
                         ));
             }
+            let signed_change =
+                meta.kind.is_some() || meta.url.is_some() || meta.username.is_some();
             let path = vault::locate(vault_arg)?;
             let _guard = vault::lock_for_update(&path)?;
             let mut v = Vault::load(&path)?;
             let before = v.file.secrets.get(&key).cloned();
             v.set_meta(&key, meta)
                 .map_err(|e| exit(EXIT_USAGE, format!("{e:#}")))?;
+            // Closing must outlast someone restoring the old `agents` line:
+            // the values get wrapped under a new item id.
+            let closes = before.as_ref().is_some_and(|b| {
+                b.agent_access() == vault::AgentAccess::Use && !b.fields.is_empty()
+            }) && v.file.secrets[&key].agent_access() == vault::AgentAccess::None;
+            if closes {
+                v.close_item(&key)?;
+            }
             // Opening values to agents is a person's decision: the access is
             // sealed into every value, and only the daemon reseals it once
             // someone confirmed with a passkey. Closing them needs no proof.
@@ -765,6 +830,100 @@ fn run(cli: Cli) -> Result<i32> {
                     &v,
                     ConfirmAction::OpenItem { key: key.clone() },
                     "confirm that agents may use it",
+                )?;
+            } else if signed_change && !v.file.secrets[&key].fields.is_empty() {
+                // Type, URL and user name are signed; a change without the
+                // key closes the item until a person accepts it.
+                if std::io::stderr().is_terminal() {
+                    let client = Client::connect_or_spawn()?;
+                    confirm_in_browser(
+                        &client,
+                        &v,
+                        ConfirmAction::AcceptItems {
+                            keys: vec![key.clone()],
+                        },
+                        "confirm the new details",
+                    )?;
+                } else {
+                    eprintln!(
+                        "{key} is unverified until a person runs `agentpass verify --accept {key}`"
+                    );
+                }
+            } else {
+                settle_if_unlocked(&v.path);
+            }
+            Ok(EXIT_OK)
+        }
+        Command::Verify { accept, keys } => {
+            let v = locate(vault_arg)?;
+            let client = Client::connect_or_spawn()?;
+            let Response::Verified {
+                vault_signed,
+                unverified,
+            } = client.request(&Request::Verify {
+                vault_path: v.path.clone(),
+            })?
+            else {
+                bail!("unexpected daemon response");
+            };
+            if vault_signed {
+                eprintln!("Keys, scope and owners of vault {}: signed", v.name());
+            } else {
+                eprintln!(
+                    "Keys, scope and owners of vault {}: NOT signed (not accepted yet, or changed outside agentpass)",
+                    v.name()
+                );
+                eprintln!(
+                    "  scope {}, owners {}",
+                    v.file.scope.map_or("not set", |s| s.as_str()),
+                    if v.file.owners.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        v.file.owners.join(", ")
+                    }
+                );
+                for p in &v.file.passkeys {
+                    eprintln!(
+                        "  passkey {:?} of {}",
+                        p.label,
+                        p.owner.as_deref().unwrap_or("-")
+                    );
+                }
+                for r in &v.file.recovery {
+                    eprintln!("  paper key {:?}", r.label);
+                }
+            }
+            for k in &unverified {
+                let item = &v.file.secrets[k];
+                println!(
+                    "{k}\t{}\t{}\t{}\tunverified",
+                    item.kind.as_str(),
+                    item.url.as_deref().unwrap_or("-"),
+                    item.username.as_deref().unwrap_or("-")
+                );
+            }
+            if !accept {
+                return Ok(if vault_signed && unverified.is_empty() {
+                    EXIT_OK
+                } else {
+                    EXIT_ERROR
+                });
+            }
+            if !vault_signed {
+                confirm_in_browser(
+                    &client,
+                    &v,
+                    ConfirmAction::AcceptVault,
+                    "accept who can open the vault",
+                )?;
+            }
+            let keys = if keys.is_empty() { unverified } else { keys };
+            if !keys.is_empty() {
+                confirm_in_browser(
+                    &client,
+                    &v,
+                    ConfirmAction::AcceptItems { keys },
+                    "accept the items as listed",
                 )?;
             }
             Ok(EXIT_OK)

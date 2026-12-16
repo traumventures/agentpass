@@ -12,7 +12,7 @@ use zeroize::Zeroize;
 
 use super::Fail;
 use crate::crypto::{self, PrivateKey};
-use crate::vault::{self, Item, ItemType, Vault};
+use crate::vault::{self, AgentAccess, Item, ItemType, Vault};
 use agentpass_protocol::EditOp;
 
 fn invalid(msg: String) -> Fail {
@@ -54,6 +54,7 @@ fn apply_inner(v: &mut Vault, key: &PrivateKey, ops: &[EditOp]) -> Result<usize,
         ));
     }
     let id = v.id().to_owned();
+    let trust = v.trusts_declared(key);
     let mut work: BTreeMap<String, Item> = v.file.secrets.clone();
 
     for op in ops {
@@ -76,7 +77,7 @@ fn apply_inner(v: &mut Vault, key: &PrivateKey, ops: &[EditOp]) -> Result<usize,
                 .ok_or_else(|| invalid(format!("cannot rename {from}: no such secret")))?;
             // v2 fields are bound to the item id and move as they are; v1
             // values are bound to the name and get resealed.
-            upgrade_item(&mut item, from, key, &public, &id)?;
+            upgrade_item(&mut item, from, key, &public, &id, trust)?;
             moved.push((to.clone(), item));
         }
     }
@@ -107,7 +108,7 @@ fn apply_inner(v: &mut Vault, key: &PrivateKey, ops: &[EditOp]) -> Result<usize,
                     return Err(invalid(format!("{k}: the value is empty")))
                 }
                 Some(val) => {
-                    upgrade_item(item, k, key, &public, &id)?;
+                    upgrade_item(item, k, key, &public, &id, trust)?;
                     // A new value gets the access agents already have, not
                     // the declaration: that one could have been opened in
                     // the file.
@@ -131,22 +132,31 @@ fn apply_inner(v: &mut Vault, key: &PrivateKey, ops: &[EditOp]) -> Result<usize,
     }
 
     v.file.secrets = work;
+    v.settle(key)
+        .map_err(|e| Fail::internal(format!("{e:#}")))?;
     Ok(ops.len())
 }
 
 /// Gives `item` an id and reseals its version 1 values (bound to the name)
-/// as `ap3:` fields with the declared access, like [`Vault::upgrade`].
+/// as `ap3:` fields: with the declared access in a vault that was never
+/// signed (like [`Vault::upgrade`]), else closed until [`Vault::settle`].
 fn upgrade_item(
     item: &mut Item,
     name: &str,
     key: &PrivateKey,
     public: &[u8; crypto::KEY_LEN],
     vault_id: &str,
+    trust: bool,
 ) -> Result<(), Fail> {
     if item.id.is_empty() {
         item.id = vault::new_item_id();
     }
-    let access = item.agent_access().as_str();
+    let access = if trust {
+        item.agent_access()
+    } else {
+        AgentAccess::None
+    }
+    .as_str();
     for (field, sealed) in item.fields.iter_mut() {
         if crypto::is_v1_value(sealed) {
             let plain = crypto::open_value(key, public, vault_id, name, sealed)

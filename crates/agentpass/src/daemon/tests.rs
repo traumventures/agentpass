@@ -244,12 +244,12 @@ fn enroll_adds_a_second_passkey_that_unlocks() {
     assert_eq!(e.code, ErrorCode::Declined);
     d.lock_all("test");
     assert_eq!(
-        confirm(&d, &path, &[1u8; 32], ConfirmAction::Enroll)
+        confirm(&d, &path, &[1u8; 32], ConfirmAction::Enroll { owner: None })
             .unwrap_err()
             .code,
         ErrorCode::Invalid
     );
-    let grant = confirm(&d, &path, &prf, ConfirmAction::Enroll).unwrap();
+    let grant = confirm(&d, &path, &prf, ConfirmAction::Enroll { owner: None }).unwrap();
     let (resp, _) = d
         .handle(Request::Enroll {
             vault_path: path.clone(),
@@ -710,4 +710,74 @@ fn closing_an_item_holds_and_a_declined_confirmation_changes_nothing() {
     let v = Vault::load(&path).unwrap();
     assert_eq!(v.file.owners, vec!["leonard".to_owned()]);
     assert_eq!(v.file.scope, Some(vault::Scope::Private));
+}
+
+fn verify(d: &Daemon, path: &Path) -> (bool, Vec<String>) {
+    let (resp, _) = d
+        .handle(Request::Verify {
+            vault_path: path.to_owned(),
+        })
+        .unwrap();
+    let Response::Verified {
+        vault_signed,
+        unverified,
+    } = resp
+    else {
+        panic!("expected Verified")
+    };
+    (vault_signed, unverified)
+}
+
+#[test]
+fn edits_by_hand_wait_for_a_person_to_accept_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = daemon();
+    let prf = [6u8; 32];
+    let path = setup_vault(&d, dir.path(), &prf);
+    unlock(&d, &path, &prf, 900).unwrap();
+    assert_eq!(verify(&d, &path), (true, vec![]));
+
+    // A paper key added to the file by hand gets nothing re-encrypted to it.
+    let stranger = age::x25519::Identity::generate();
+    let mut v = Vault::load(&path).unwrap();
+    v.file.recovery.push(vault::RecoveryEntry {
+        label: "mine".into(),
+        recipient: stranger.to_public().to_string(),
+        created: None,
+    });
+    // A card stored without the key.
+    v.set_meta(
+        "card",
+        vault::ItemMeta {
+            kind: Some(vault::ItemType::Card),
+            url: Some("https://shop.example".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    v.set_field("card", "number", b"4111").unwrap();
+    v.save().unwrap();
+    d.handle(Request::Settle {
+        vault_path: path.clone(),
+    })
+    .unwrap();
+    assert_eq!(verify(&d, &path), (false, vec!["card".to_owned()]));
+    let e = confirm(
+        &d,
+        &path,
+        &prf,
+        ConfirmAction::AddRecovery {
+            label: "safe".into(),
+            recipient: age::x25519::Identity::generate().to_public().to_string(),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Invalid);
+    d.lock_all("test");
+    assert!(unlock_paper(&d, &path, &stranger).is_err());
+
+    unlock(&d, &path, &prf, 900).unwrap();
+    confirm(&d, &path, &prf, ConfirmAction::AcceptVault).unwrap();
+    confirm(&d, &path, &prf, ConfirmAction::AcceptItems { keys: vec![] }).unwrap();
+    assert_eq!(verify(&d, &path), (true, vec![]));
 }

@@ -85,6 +85,15 @@ pub enum Request {
         vault_path: PathBuf,
         renames: Vec<(String, String)>,
     },
+    /// Reseals and signs items changed while the vault is unlocked (see
+    /// `Vault::settle`); does nothing while locked.
+    Settle {
+        vault_path: PathBuf,
+    },
+    /// What of the vault's metadata is signed; needs it unlocked.
+    Verify {
+        vault_path: PathBuf,
+    },
     Lock {
         vault_path: Option<PathBuf>,
     },
@@ -114,8 +123,23 @@ pub enum ConfirmAction {
         passkey: Option<String>,
         recovery: Option<String>,
     },
-    /// Register another passkey (then [`Request::Enroll`] with the grant).
-    Enroll,
+    /// Register another passkey (then [`Request::Enroll`] with the grant),
+    /// for `owner` (one of the vault's owners) if given.
+    Enroll {
+        #[serde(default)]
+        owner: Option<String>,
+    },
+    /// Accept the vault's scope, owners and keys as they are now: signs
+    /// them into the vault key file. Needed once per vault (after the
+    /// upgrade to signed metadata) and whenever they were changed by
+    /// editing the file.
+    AcceptVault,
+    /// Accept the metadata (type, URL, user name, agent access) of these
+    /// items as it is now and sign it; every unverified item when empty.
+    AcceptItems {
+        #[serde(default)]
+        keys: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,6 +166,14 @@ pub enum Response {
     },
     Locked {
         count: usize,
+    },
+    /// Answer to [`Request::Verify`].
+    Verified {
+        /// Whether the keys, scope and owners match the vault key file.
+        vault_signed: bool,
+        /// Items whose metadata is not signed (closed to agents until
+        /// accepted).
+        unverified: Vec<String>,
     },
     Ok,
     Error {

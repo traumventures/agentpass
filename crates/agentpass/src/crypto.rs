@@ -27,6 +27,10 @@ const VALUE_PREFIX: &str = "ap1:";
 const WRAP_PREFIX: &str = "apw1:";
 const FIELD_PREFIX: &str = "ap2:";
 const FIELD_V3_PREFIX: &str = "ap3:";
+const CLOSED_PREFIX: &str = "apc:";
+const MAC_PREFIX: &str = "am1:";
+/// Length of the metadata digest stored with the vault key.
+pub const DIGEST_LEN: usize = 32;
 /// Upper bound for a single secret value.
 pub const MAX_VALUE_LEN: usize = 1 << 20;
 
@@ -165,6 +169,15 @@ const V3_FIELD: Domain = Domain {
     info: b"agentpass v3 field key",
     prefix: FIELD_V3_PREFIX,
 };
+/// A field closed to agents while the vault was locked: its sealed text
+/// wrapped once more, bound to the item's new id, so putting back the old
+/// `agents` line (and the item's old signature) does not reopen it.
+const CLOSED_FIELD: Domain = Domain {
+    aad: b"agentpass closed field\0",
+    info: b"agentpass closed field key",
+    prefix: CLOSED_PREFIX,
+};
+
 fn aad(domain: &Domain, parts: &[&str]) -> Vec<u8> {
     let mut aad = domain.aad.to_vec();
     for (i, part) in parts.iter().enumerate() {
@@ -202,7 +215,13 @@ fn seal(
     aad: &[u8],
     plaintext: &[u8],
 ) -> Result<String, CryptoError> {
-    if plaintext.len() > MAX_VALUE_LEN {
+    // A closed field wraps a sealed text (base64, a third larger).
+    let max = if domain.prefix == CLOSED_PREFIX {
+        2 * MAX_VALUE_LEN
+    } else {
+        MAX_VALUE_LEN
+    };
+    if plaintext.len() > max {
         return Err(CryptoError::TooLarge);
     }
     let eph = Zeroizing::new(random_bytes::<KEY_LEN>()?);
@@ -344,6 +363,109 @@ pub fn is_v3_field(sealed: &str) -> bool {
     sealed.starts_with(FIELD_V3_PREFIX)
 }
 
+/// Wraps a sealed field (`ap1:`/`ap2:`/`ap3:`, bound to `old_item_id`) so
+/// that it opens only as closed to agents, bound to `new_item_id`. Needs
+/// only the public key: closing an item works while the vault is locked.
+pub fn close_field(
+    public: &[u8; KEY_LEN],
+    vault_id: &str,
+    new_item_id: &str,
+    field: &str,
+    old_item_id: &str,
+    sealed: &str,
+) -> Result<String, CryptoError> {
+    let mut inner = Vec::with_capacity(old_item_id.len() + 1 + sealed.len());
+    inner.extend_from_slice(old_item_id.as_bytes());
+    inner.push(0);
+    inner.extend_from_slice(sealed.as_bytes());
+    seal(
+        &CLOSED_FIELD,
+        public,
+        &aad(&CLOSED_FIELD, &[vault_id, new_item_id, field]),
+        &inner,
+    )
+}
+
+/// Unwraps a closed field: the old item id and the sealed text inside
+/// (itself closed again if the item was closed twice while locked).
+pub fn open_closed_field(
+    key: &PrivateKey,
+    public: &[u8; KEY_LEN],
+    vault_id: &str,
+    item_id: &str,
+    field: &str,
+    sealed: &str,
+) -> Result<(String, String), CryptoError> {
+    let inner = open(
+        &CLOSED_FIELD,
+        key,
+        public,
+        &aad(&CLOSED_FIELD, &[vault_id, item_id, field]),
+        sealed,
+    )?;
+    let text = std::str::from_utf8(inner.as_slice()).map_err(|_| CryptoError::Malformed)?;
+    let (old_id, sealed) = text.split_once('\0').ok_or(CryptoError::Malformed)?;
+    if old_id.contains('\0') {
+        return Err(CryptoError::Malformed);
+    }
+    Ok((old_id.to_owned(), sealed.to_owned()))
+}
+
+/// True for a field closed while the vault was locked ([`close_field`]).
+pub fn is_closed_field(sealed: &str) -> bool {
+    sealed.starts_with(CLOSED_PREFIX)
+}
+
+fn encode_parts(parts: &[&str]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for p in parts {
+        out.extend_from_slice(&(p.len() as u64).to_be_bytes());
+        out.extend_from_slice(p.as_bytes());
+    }
+    out
+}
+
+fn meta_mac_key(key: &PrivateKey) -> Zeroizing<[u8; 32]> {
+    let hk = Hkdf::<Sha256>::new(Some(b"agentpass v1 metadata"), key.0.as_slice());
+    let mut k = Zeroizing::new([0u8; 32]);
+    hk.expand(b"agentpass item metadata mac key", k.as_mut())
+        .expect("valid HKDF length");
+    k
+}
+
+/// Signs an item's metadata (HMAC-SHA256 with a key derived from the vault
+/// key), so a change made by editing the file shows as unverified.
+pub fn meta_mac(key: &PrivateKey, parts: &[&str]) -> String {
+    use hmac::{Hmac, Mac};
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(meta_mac_key(key).as_ref())
+        .expect("HMAC takes any key length");
+    mac.update(&encode_parts(parts));
+    format!("{MAC_PREFIX}{}", b64(&mac.finalize().into_bytes()))
+}
+
+/// Checks a [`meta_mac`] in constant time.
+pub fn verify_meta_mac(key: &PrivateKey, parts: &[&str], sig: &str) -> bool {
+    use hmac::{Hmac, Mac};
+    let Some(raw) = sig.strip_prefix(MAC_PREFIX).and_then(from_b64) else {
+        return false;
+    };
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(meta_mac_key(key).as_ref())
+        .expect("HMAC takes any key length");
+    mac.update(&encode_parts(parts));
+    mac.verify_slice(&raw).is_ok()
+}
+
+/// SHA-256 over the vault's protected metadata (recipients, scope, owners),
+/// kept inside the vault key file: only a holder of the vault key can write
+/// a matching one.
+pub fn meta_digest(parts: &[&str]) -> [u8; DIGEST_LEN] {
+    use sha2::Digest;
+    let mut h = Sha256::new();
+    h.update(b"agentpass v1 vault metadata\0");
+    h.update(encode_parts(parts));
+    h.finalize().into()
+}
+
 /// True for a v1 value (bound to the secret's name instead of an item id).
 pub fn is_v1_value(sealed: &str) -> bool {
     sealed.starts_with(VALUE_PREFIX)
@@ -453,17 +575,43 @@ pub fn parse_recipient(s: &str) -> Result<age::x25519::Recipient, CryptoError> {
     s.parse().map_err(|_| CryptoError::Malformed)
 }
 
-/// Encrypts the vault's private key as an ASCII-armored age file to every
-/// recipient (passkeys and paper keys). Readable with stock `rage -d -i`.
-pub fn seal_vault_key(key: &PrivateKey, recipients: &[String]) -> Result<String, CryptoError> {
+/// The vault's own age identity, derived from its private key. The vault
+/// key file is also encrypted to it, so the daemon can read the metadata
+/// digest in it with nothing but the vault key.
+fn self_identity(key: &PrivateKey) -> Result<age::x25519::Identity, CryptoError> {
+    use bech32::ToBase32;
+    let hk = Hkdf::<Sha256>::new(Some(b"agentpass v2 self recipient"), key.0.as_slice());
+    let mut sk = Zeroizing::new([0u8; KEY_LEN]);
+    hk.expand(b"vault key file", sk.as_mut())
+        .expect("valid HKDF length");
+    let encoded = Zeroizing::new(
+        bech32::encode("age-secret-key-", sk.to_base32(), bech32::Variant::Bech32)
+            .map_err(|_| CryptoError::Malformed)?
+            .to_uppercase(),
+    );
+    encoded
+        .parse::<age::x25519::Identity>()
+        .map_err(|_| CryptoError::Malformed)
+}
+
+/// Encrypts the vault's private key, followed by the metadata digest
+/// ([`meta_digest`]), as an ASCII-armored age file to every recipient
+/// (passkeys and paper keys) and to the vault itself. With stock
+/// `rage -d -i`, the first 32 bytes are the key.
+pub fn seal_vault_key(
+    key: &PrivateKey,
+    recipients: &[String],
+    digest: &[u8; DIGEST_LEN],
+) -> Result<String, CryptoError> {
     use std::io::Write;
-    let parsed = recipients
+    let mut parsed = recipients
         .iter()
         .map(|r| parse_recipient(r))
         .collect::<Result<Vec<_>, _>>()?;
     if parsed.is_empty() {
         return Err(CryptoError::Malformed);
     }
+    parsed.push(self_identity(key)?.to_public());
     let encryptor =
         age::Encryptor::with_recipients(parsed.iter().map(|r| r as &dyn age::Recipient))
             .map_err(|_| CryptoError::Malformed)?;
@@ -471,17 +619,16 @@ pub fn seal_vault_key(key: &PrivateKey, recipients: &[String]) -> Result<String,
     let armor = age::armor::ArmoredWriter::wrap_output(&mut out, age::armor::Format::AsciiArmor)?;
     let mut w = encryptor.wrap_output(armor)?;
     w.write_all(key.0.as_slice())?;
+    w.write_all(digest)?;
     w.finish()?.finish()?;
     String::from_utf8(out).map_err(|_| CryptoError::Malformed)
 }
 
-/// Decrypts the vault key file with one identity and checks the key against
-/// the vault's public key.
-pub fn open_vault_key(
+/// Reads a vault key file: the key and, if it has one, the digest.
+fn read_vault_key(
     armored: &str,
     identity: &dyn age::Identity,
-    public: &[u8; KEY_LEN],
-) -> Result<PrivateKey, CryptoError> {
+) -> Result<(PrivateKey, Option<[u8; DIGEST_LEN]>), CryptoError> {
     use std::io::Read;
     let reader = age::armor::ArmoredReader::new(armored.as_bytes());
     let decryptor = age::Decryptor::new(reader).map_err(|_| CryptoError::Malformed)?;
@@ -491,15 +638,38 @@ pub fn open_vault_key(
     let mut out = SecureBuf::new(KEY_LEN)?;
     r.read_exact(out.as_mut_slice())
         .map_err(|_| CryptoError::Decrypt)?;
-    let mut extra = [0u8; 1];
-    if r.read(&mut extra).map_err(|_| CryptoError::Decrypt)? != 0 {
-        return Err(CryptoError::Malformed);
-    }
-    let key = PrivateKey(out);
+    let mut rest = Vec::new();
+    r.read_to_end(&mut rest).map_err(|_| CryptoError::Decrypt)?;
+    let digest = match rest.len() {
+        0 => None,
+        DIGEST_LEN => Some(rest.try_into().expect("checked length")),
+        _ => return Err(CryptoError::Malformed),
+    };
+    Ok((PrivateKey(out), digest))
+}
+
+/// Decrypts the vault key file with one identity and checks the key against
+/// the vault's public key.
+pub fn open_vault_key(
+    armored: &str,
+    identity: &dyn age::Identity,
+    public: &[u8; KEY_LEN],
+) -> Result<PrivateKey, CryptoError> {
+    let (key, _) = read_vault_key(armored, identity)?;
     if &key.public_key() != public {
         return Err(CryptoError::Decrypt);
     }
     Ok(key)
+}
+
+/// The metadata digest in the vault key file, read with the vault key
+/// itself. `None` for files written before it existed (or not for `key`).
+pub fn vault_key_digest(armored: &str, key: &PrivateKey) -> Option<[u8; DIGEST_LEN]> {
+    let identity = self_identity(key).ok()?;
+    let (inner, digest) = read_vault_key(armored, &identity).ok()?;
+    (inner.public_key() == key.public_key())
+        .then_some(digest)
+        .flatten()
 }
 
 #[cfg(test)]
@@ -678,6 +848,7 @@ mod tests {
         let file = seal_vault_key(
             &k,
             &[pk.to_public().to_string(), paper.to_public().to_string()],
+            &[7u8; DIGEST_LEN],
         )
         .unwrap();
         assert!(file.starts_with("-----BEGIN AGE ENCRYPTED FILE-----"));
@@ -695,8 +866,8 @@ mod tests {
             open_vault_key(&file, &pk, &other_pub),
             Err(CryptoError::Decrypt)
         ));
-        assert!(seal_vault_key(&k, &[]).is_err());
-        assert!(seal_vault_key(&k, &["nope".into()]).is_err());
+        assert!(seal_vault_key(&k, &[], &[0; DIGEST_LEN]).is_err());
+        assert!(seal_vault_key(&k, &["nope".into()], &[0; DIGEST_LEN]).is_err());
         assert!(open_vault_key("garbage", &pk, &p).is_err());
     }
 }
