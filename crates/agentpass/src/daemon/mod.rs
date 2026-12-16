@@ -1690,8 +1690,13 @@ fn provide_secret(
     ))
 }
 
+/// Hex, not base64url: a flow ID starting with `-` would read as an option
+/// in `agentpass wait <ID>`.
 fn token_short() -> Result<String, Fail> {
-    Ok(crypto::b64url(&crypto::random_bytes::<12>()?))
+    Ok(crypto::random_bytes::<12>()?
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
 }
 
 fn locked_fail(v: &Vault) -> Fail {
