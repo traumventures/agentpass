@@ -885,6 +885,12 @@ impl Daemon {
     /// page still needs the passkey before anything is shown.
     pub fn open_vault(&self, path: &str) -> Result<String, Fail> {
         self.touch();
+        // Known paths are canonical (macOS: /var → /private/var); compare
+        // the same form so a page that sends the plain path still matches.
+        let canonical = vault::absolute(Path::new(path))
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| path.to_owned());
+        let path = canonical.as_str();
         if !self.known_vaults().iter().any(|k| k.path == path) {
             return Err(Fail::new(
                 ErrorCode::NotFound,
