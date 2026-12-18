@@ -211,6 +211,10 @@ pub struct KnownVault {
     pub name: String,
     pub path: String,
     pub secret_count: usize,
+    /// The items' plain-text metadata, so the page can list every source's
+    /// items before any vault is opened. Never a value.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<SecretSummary>,
 }
 
 /// Body of `POST /api/vaults/open`: starts an editor session for a known
@@ -291,7 +295,8 @@ pub struct SecretSummary {
     /// Names of the encrypted fields (never their values).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<String>,
-    /// Whether agents may use the item ("use" or "none").
+    /// What agents may do with the item: "use" (read it), "fill" (only into
+    /// the page of its URL) or "none".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agents: Option<String>,
 }

@@ -274,6 +274,8 @@ pub fn vault_page(props: &VaultPageProps) -> Html {
     let stage = use_state(|| Stage::Loading);
     let busy = use_state(|| false);
     let error = use_state(|| None::<String>);
+    // The item picked in the list of all sources, selected once its vault is open.
+    let want = use_state(|| None::<String>);
 
     let load = {
         let stage = stage.clone();
@@ -315,38 +317,29 @@ pub fn vault_page(props: &VaultPageProps) -> Html {
             </>
         },
         Stage::Pick(list) => {
-            let rows = list.iter().map(|v| {
-                let onclick = {
-                    let (load, error, path) = (load.clone(), error.clone(), v.path.clone());
-                    Callback::from(move |_: MouseEvent| {
-                        let (load, error, path) = (load.clone(), error.clone(), path.clone());
-                        wasm_bindgen_futures::spawn_local(async move {
-                            match api::open_vault(&path).await {
-                                Ok(token) => {
-                                    keep_token(&token);
-                                    load.emit(token);
-                                }
-                                Err(e) => error.set(Some(e)),
+            let open = {
+                let (load, error, want) = (load.clone(), error.clone(), want.clone());
+                Callback::from(move |(path, key): (String, Option<String>)| {
+                    let (load, error, want) = (load.clone(), error.clone(), want.clone());
+                    wasm_bindgen_futures::spawn_local(async move {
+                        match api::open_vault(&path).await {
+                            Ok(token) => {
+                                keep_token(&token);
+                                want.set(key);
+                                load.emit(token);
                             }
-                        });
-                    })
-                };
-                html! {
-                    <button class="vault-pick" {onclick}>
-                        <strong>{ &v.name }</strong>
-                        <span class="muted">{ format!("{} items", v.secret_count) }</span>
-                        <code>{ &v.path }</code>
-                    </button>
-                }
-            });
+                            Err(e) => error.set(Some(e)),
+                        }
+                    });
+                })
+            };
             html! {
                 <>
-                    <h1>{ "Vaults" }</h1>
                     if list.is_empty() {
+                        <h1>{ "Vaults" }</h1>
                         <p class="muted">{ "No vault yet. Create one with " }<code>{ "agentpass setup" }</code>{ "." }</p>
                     } else {
-                        <p>{ "Choose a vault. You confirm with your passkey next." }</p>
-                        <div class="vault-list">{ for rows }</div>
+                        <AllItems list={list.clone()} popup={props.popup.clone()} {open} />
                     }
                     if let Some(e) = &*error { <p class="error" role="alert">{ e }</p> }
                 </>
@@ -400,8 +393,130 @@ pub fn vault_page(props: &VaultPageProps) -> Html {
             }
         }
         Stage::Open(info, token) => html! {
-            <VaultView info={(**info).clone()} token={token.clone()} popup={props.popup.clone()} />
+            <VaultView info={(**info).clone()} token={token.clone()} popup={props.popup.clone()} want={(*want).clone()} />
         },
+    }
+}
+
+/// Back to the list of every source's items: the same address without the
+/// kept session, so the page starts over at the list.
+fn all_sources() {
+    let Some(w) = web_sys::window() else { return };
+    let search = w.location().search().unwrap_or_default();
+    let _ = w.location().replace(&format!("/vault{search}"));
+}
+
+#[derive(Properties, PartialEq)]
+struct AllItemsProps {
+    list: Vec<KnownVault>,
+    popup: Popup,
+    /// Opens a vault (its path), with the item to show first.
+    open: Callback<(String, Option<String>)>,
+}
+
+/// Every known source's items in one list from their plain-text metadata, the
+/// tab's site first. Picking one opens its vault, which asks for the passkey.
+#[function_component(AllItems)]
+fn all_items(props: &AllItemsProps) -> Html {
+    let query = use_state(String::new);
+    let q = query.to_lowercase();
+    let several = props.list.len() > 1;
+    let items: Vec<(&KnownVault, &SecretSummary)> = props
+        .list
+        .iter()
+        .flat_map(|v| v.secrets.iter().map(move |s| (v, s)))
+        .filter(|(v, s)| {
+            q.is_empty()
+                || s.key.to_lowercase().contains(&q)
+                || v.name.to_lowercase().contains(&q)
+                || s.url
+                    .as_deref()
+                    .is_some_and(|u| u.to_lowercase().contains(&q))
+                || s.username
+                    .as_deref()
+                    .is_some_and(|u| u.to_lowercase().contains(&q))
+                || s.labels.iter().any(|l| l.to_lowercase().contains(&q))
+        })
+        .collect();
+    let row = |(v, s): &(&KnownVault, &SecretSummary)| {
+        let onclick = {
+            let (open, path, key) = (props.open.clone(), v.path.clone(), s.key.clone());
+            Callback::from(move |_: MouseEvent| open.emit((path.clone(), Some(key.clone()))))
+        };
+        let sub = s
+            .username
+            .clone()
+            .or_else(|| s.url.clone())
+            .unwrap_or_default();
+        let access = match s.agents.as_deref() {
+            Some("fill") => "agents fill",
+            Some("none") => "people only",
+            _ => "",
+        };
+        html! {
+            <button class="vault-row" {onclick}>
+                <span class="kind">
+                    { kind_label(kind_of(s)) }
+                    if several { { " · " }{ &v.name } }
+                    if !access.is_empty() { { " · " }{ access } }
+                </span>
+                <strong>{ &s.key }</strong>
+                if !sub.is_empty() { <small class="muted">{ sub }</small> }
+            </button>
+        }
+    };
+    let site = props.popup.site.as_deref();
+    let (here, rest): (Vec<_>, Vec<_>) = items.into_iter().partition(|(_, s)| on_site(site, s));
+    let list = match site {
+        None => html! { <>{ for rest.iter().map(&row) }</> },
+        Some(host) => html! { <>
+            <div class="vault-group">{ "This site" }<span>{ host }</span></div>
+            if here.is_empty() { <p class="vault-empty muted">{ "Nothing saved for this site." }</p> }
+            { for here.iter().map(&row) }
+            if !rest.is_empty() { <div class="vault-group">{ "All items" }</div> }
+            { for rest.iter().map(&row) }
+        </> },
+    };
+    let vaults = props.list.iter().map(|v| {
+        let onclick = {
+            let (open, path) = (props.open.clone(), v.path.clone());
+            Callback::from(move |_: MouseEvent| open.emit((path.clone(), None)))
+        };
+        html! {
+            <button class="vault-row" {onclick}>
+                <strong>{ &v.name }</strong>
+                <small class="muted">{ format!("{} items", v.secret_count) }</small>
+            </button>
+        }
+    });
+    let oninput = {
+        let query = query.clone();
+        Callback::from(move |e: InputEvent| query.set(input_value(&e)))
+    };
+    let onkeydown = {
+        let query = query.clone();
+        Callback::from(move |e: KeyboardEvent| {
+            if e.key() == "Escape" && !query.is_empty() {
+                e.prevent_default();
+                e.stop_propagation();
+                query.set(String::new());
+            }
+        })
+    };
+    let popup = props.popup.on;
+    html! {
+        <div class={classes!("vault-app", popup.then_some("popup"))}>
+            <aside class="vault-side">
+                <div class="vault-head"><strong>{ "All sources" }</strong></div>
+                <input class="vault-search" type="search" placeholder="Search every source" value={(*query).clone()}
+                    {oninput} {onkeydown} autofocus={popup} />
+                <div class="vault-items">{ list }</div>
+            </aside>
+            <section class="vault-detail">
+                <p class="muted">{ "Choose an item: its vault opens with your passkey. Or open a whole source:" }</p>
+                <div class="vault-items">{ for vaults }</div>
+            </section>
+        </div>
     }
 }
 
@@ -418,6 +533,9 @@ struct ViewProps {
     info: EditInfo,
     token: String,
     popup: Popup,
+    /// The item to show first (picked in the list of all sources).
+    #[prop_or_default]
+    want: Option<String>,
 }
 
 #[function_component(VaultView)]
@@ -445,10 +563,14 @@ fn vault_view(props: &ViewProps) -> Html {
                 .map(|s| s.key.clone())
         });
         let save = props.popup.save;
+        let want = props
+            .want
+            .clone()
+            .filter(|k| props.info.vault.secrets.iter().any(|s| s.key == *k));
         use_state(move || match saved {
             Some(key) if save => Sel::Item(key),
             _ if save => Sel::New,
-            _ => first.map_or(Sel::None, Sel::Item),
+            _ => want.or(first).map_or(Sel::None, Sel::Item),
         })
     };
     let draft = use_state(|| props.popup.draft(&props.info.vault.secrets));
@@ -674,6 +796,7 @@ fn vault_view(props: &ViewProps) -> Html {
         <div class={classes!("vault-app", popup.then_some("popup"))}>
             <aside class="vault-side">
                 <div class="vault-head">
+                    <button class="vault-back" title="All sources" onclick={Callback::from(|_: MouseEvent| all_sources())}>{ "‹" }</button>
                     <strong>{ &vault.name }</strong>
                     if !popup { <button class="primary small" onclick={onnew}>{ "New" }</button> }
                 </div>
@@ -803,6 +926,7 @@ fn item_detail(p: &DetailProps) -> Html {
             <p class="hint muted">
                 { match s.agents.as_deref() {
                     Some("use") => "Agents may use this item while the vault is unlocked.",
+                    Some("fill") => "The browser may fill this item into its site while the vault is unlocked; agents never see it.",
                     _ => "Agents cannot read this item; it is only shown here.",
                 } }
             </p>

@@ -19,7 +19,7 @@ has been done yet.
 
 1. Field values (passwords, tokens, card numbers, TOTP seeds).
 2. The vault's X25519 private key (`vault_key`): opens every value.
-3. Access decisions: which items agents may read (`agents = "use" | "none"`),
+3. Access decisions: which items agents may read (`agents = "use" | "fill" | "none"`),
    scope, owners, enrolled passkeys and paper keys.
 4. Item metadata that decides where a value goes: type, URL, user name.
 

@@ -199,7 +199,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 pub struct BackupOptions {
     /// The backup repository.
     pub dir: PathBuf,
-    /// Vault files on top of the known ones (`~/.config/agentpass/known-vaults`).
+    /// Vault files on top of the registered sources (`agentpass sources`).
     pub include: Vec<PathBuf>,
     /// An emergency export older than this is written again.
     pub export_every: Duration,
@@ -258,18 +258,11 @@ pub fn default_backup_dir() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".local/share/agentpass/backup"))
 }
 
-/// Vault files the daemon has seen (`~/.config/agentpass/known-vaults`).
+/// The vault files of every registered source (`agentpass sources`).
 pub fn known_vault_paths() -> Vec<PathBuf> {
-    let Some(file) = dirs::config_dir().map(|d| d.join("agentpass").join("known-vaults")) else {
-        return vec![];
-    };
-    std::fs::read_to_string(file)
+    crate::source::Registry::load()
+        .map(|r| r.sources().iter().map(|s| s.path.clone()).collect())
         .unwrap_or_default()
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(PathBuf::from)
-        .collect()
 }
 
 const GITIGNORE: &str = "status.json\n*.tmp*\n";

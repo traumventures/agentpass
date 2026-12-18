@@ -22,9 +22,12 @@ agentpass keeps secrets in a `*.agentpass.toml` vault (default `secrets.agentpas
 ## Reading secrets
 
 ```sh
-agentpass list                      # names (with folders) + descriptions; works while locked
+agentpass find stripe               # search every vault you can reach; prints source:key addresses
+agentpass list                      # names (with folders) + descriptions of the vault here; works while locked
 agentpass status                    # exit 0 = unlocked, 3 = locked
 ```
+
+Every vault you can reach is a **source** with a short name (`agentpass sources` lists them). Address an item anywhere as `source:key`, e.g. `agentpass get kajo:production/DB_URL`; no `cd` into the repository needed. A bare key uses the vault of the current directory, else the one source that has it.
 
 If the vault is locked (any command exits with code **3**), follow the browser-step pattern below with `agentpass unlock`. The page preselects 24 hours; the user can pick another duration (15 min to 72 hours), and the vault always locks again on its own.
 
@@ -36,7 +39,7 @@ agentpass run -e PGPASSWORD=production/DB_PASSWORD -- psql -h db -U app -c 'sele
 agentpass run -e NPM_TOKEN -- npm publish
 ```
 
-`run -e NAME=KEY` exports secret `KEY` as variable `NAME`; `-e production/DB_PASSWORD` exports `DB_PASSWORD`. `run` exits with the command's own exit code. When done, run `agentpass lock` unless the user wants it to stay unlocked.
+`run -e NAME=KEY` exports secret `KEY` as variable `NAME`; `-e production/DB_PASSWORD` (or `-e kajo:production/DB_PASSWORD`) exports `DB_PASSWORD`. `run` exits with the command's own exit code. When done, run `agentpass lock` unless the user wants it to stay unlocked.
 
 ## Asking for a new secret
 
@@ -77,9 +80,27 @@ agentpass get github --url https://github.com/login | …          # only if the
 agentpass meta github --type login --url https://github.com --username ops@example.com --label dev
 ```
 
-Items marked `agents = "none"` (cards by default) answer exit 1 to you: they are for the user only. Don't work around it; editing the vault file does not open them. Paper keys (`recovery`), `unlock --paper-key` and `export --keepass` are for the user at a terminal; never run them yourself.
+Every item says what agents may do with it (`agents` in `list --json`):
 
-Only with confirmation: whatever gives agents more needs the user to confirm it with a passkey in the browser: `meta --agents use` (or a `--type` that opens an item), `name --scope/--owner`, `passkey add|remove`, `verify --accept`, `meta --url/--username/--type` on a stored item, `recovery add|remove`, `get --reveal` of a closed item, `export --keepass`. These commands block until the confirmation is done, so don't run them yourself: tell the user the exact command to run in their terminal and what it changes. If the user declines, accept it. Restricting (`meta --agents none`) works directly. Importing another password manager (`import --from …`) is the user's job: their CSV export holds every password in plain text, so never read or open it.
+- `use`: read it with `get`/`run` (the default).
+- `fill`: only the browser fills it into the page of the item's own URL (`get --url <page>` from the browser's autofill); `get` without a fitting page answers exit 1. Typical for logins you should sign in with but never see.
+- `none`: for the user only (cards by default); exit 1 to you.
+
+Don't work around exit 1; editing the vault file does not open an item (the access is sealed into every value). Every read, fill and payment lands in the audit log (`agentpass audit`). Paper keys (`recovery`), `unlock --paper-key` and `export --keepass` are for the user at a terminal; never run them yourself.
+
+Only with confirmation: whatever gives agents more needs the user to confirm it with a passkey in the browser: `meta --agents use` or `--agents fill` on a narrower item (or a `--type` that opens an item), `mandate`, `name --scope/--owner`, `passkey add|remove`, `verify --accept`, `meta --url/--username/--type` on a stored item, `recovery add|remove`, `get --reveal` of a closed item, `export --keepass`. These commands block until the confirmation is done, so don't run them yourself: tell the user the exact command to run in their terminal and what it changes. If the user declines, accept it. Restricting works directly: `meta --agents fill` (needs the vault unlocked) or `meta --agents none`. Importing another password manager (`import --from …`) is the user's job: their CSV export holds every password in plain text, so never read or open it.
+
+## Paying with a card: only with a mandate
+
+You never see a card number, and you never ask for one. To buy something, the user grants a **mandate** for one card on one shop, confirmed with their passkey:
+
+```sh
+agentpass mandate kajo:cards/visa --site shop.example --max "50 EUR" --uses 1 --valid 2h --purpose "domain kajo.dev"
+agentpass mandates            # what still holds: id, card, site, payments left, time left, max
+agentpass revoke <ID>         # end one early
+```
+
+`mandate` blocks until the user confirms, so in Werk ask with `werk(action="payment.mandate", input={card, site, max, purpose})` (a card in the issue's thread opens the confirmation on the user's Mac); elsewhere tell the user the exact command (with site, maximum, number of payments, validity and purpose) and let them run it. While it holds, the browser fills the card into checkout pages of that site (and its subdomains) only, and each payment uses one of its `--uses`; another site gets nothing. Keep to the `--max` and the purpose yourself: check the total on the final page before you submit, and stop and ask the user if it is higher or the cart differs. A mandate ends when it runs out, is revoked, or the vault locks.
 
 ## Renaming, moving and deleting
 
@@ -91,7 +112,10 @@ agentpass mv production/DB_PASSWORD staging/       # into a folder, keeps the na
 agentpass mv old-prod/ production/                 # move or rename a whole folder
 agentpass rm testing/OLD_TOKEN                     # delete secrets
 agentpass rm -r legacy/                            # delete a folder with everything in it
+agentpass mv kajo:production/STRIPE_KEY team:stripe/   # one item into another vault (both unlocked)
 ```
+
+Between vaults `mv` moves one item, keeps what agents may do with it, and asks the user for a passkey if agents may not read it (then tell the user to run it).
 
 `mv` needs an unlocked vault (values are re-encrypted under their new names; exit 3 = unlock first) and never overwrites an existing name. `rm` works while locked and cannot be undone except through git, so delete only what the task asks for. Check names with `agentpass list` first.
 
@@ -127,7 +151,7 @@ When the user wants to move only some rows of another password manager's CSV exp
 
 Secret names may contain folders: `production/DB_PASSWORD`, `testing/DB_PASSWORD`. Choose the folder matching the environment the user asked for.
 
-agentpass uses the `*.agentpass.toml` in the current directory (or the nearest parent that has one). If a directory has several, commands exit with code **2** and list them; then add `--file <path>` (relative to the current directory) to every command. If it's unclear which vault the task needs, ask the user.
+agentpass uses the `*.agentpass.toml` in the current directory (or the nearest parent that has one). If a directory has several, commands exit with code **2** and list them; then add `--file <path>` (relative to the current directory) to every command. For a vault elsewhere use its address (`source:key`, from `agentpass find`); `agentpass sources add <vault file> --name <name>` registers one that is missing. If it's unclear which vault the task needs, ask the user.
 
 ## Exit codes
 
