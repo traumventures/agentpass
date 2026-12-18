@@ -15,6 +15,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::secmem::SecureBuf;
+use crate::vault::AgentAccess;
 
 pub const MAX_HEADER: usize = 64 * 1024;
 /// Largest secret a request may carry after its line (a paper key).
@@ -65,11 +66,41 @@ pub enum Request {
         /// (the flow id): reads items closed to agents, even while locked.
         #[serde(default)]
         grant: Option<String>,
-        /// Autofill: the address of the page the value goes into. The item
-        /// must be a login whose signed URL names that site
-        /// ([`crate::site::matches`]); otherwise the read is declined.
+        /// Autofill: the address of the page the value goes into (the
+        /// top-level page, not a payment iframe). A login, or any item agents
+        /// may only fill, needs a signed URL naming that site
+        /// ([`crate::site::matches`]); a card needs a confirmed
+        /// [`ConfirmAction::Mandate`] for the site, which the daemon finds
+        /// itself. Otherwise the read is declined.
         #[serde(default)]
         url: Option<String>,
+    },
+    /// Narrows what agents may do with an item (`use` → `fill` → `none`),
+    /// resealing and signing it; needs the vault unlocked and the item's
+    /// metadata signed. Widening needs [`ConfirmAction::OpenItem`].
+    Narrow {
+        vault_path: PathBuf,
+        key: String,
+        access: AgentAccess,
+    },
+    /// Moves an item into another vault (both unlocked; an unconfirmed item
+    /// arrives closed to agents):
+    /// stored in the destination first, then removed from the source. An
+    /// item agents may not read needs `grant`, a confirmed
+    /// [`ConfirmAction::Reveal`] of it.
+    Move {
+        from_vault: PathBuf,
+        from_key: String,
+        to_vault: PathBuf,
+        to_key: String,
+        #[serde(default)]
+        grant: Option<String>,
+    },
+    /// The confirmed mandates that are still valid (metadata only).
+    Mandates,
+    /// Withdraws a mandate or another confirmation before it expires.
+    Revoke {
+        id: String,
     },
     /// Autofill: the logins of the unlocked vaults whose signed URL names
     /// the site of `url`. Metadata only, never a value.
@@ -126,8 +157,27 @@ pub enum ConfirmAction {
     Reveal { key: String },
     /// Read every item, for `export`.
     Export,
-    /// Open an item to agents: seal its fields with `agents = "use"`.
-    OpenItem { key: String },
+    /// Widen what agents may do with an item: seal its fields with
+    /// `access` (`use` when absent).
+    OpenItem {
+        key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        access: Option<AgentAccess>,
+    },
+    /// Let agents fill card `key` into checkout pages of `site`: at most
+    /// `uses` times (each read of the card number counts), for `valid_secs`
+    /// (at most a week). `max_amount` and `purpose` are what the person
+    /// agreed to; the agent and the browser enforce the amount at checkout.
+    Mandate {
+        key: String,
+        site: String,
+        #[serde(default)]
+        max_amount: Option<String>,
+        uses: u32,
+        valid_secs: u64,
+        #[serde(default)]
+        purpose: Option<String>,
+    },
     /// Change who the vault is shared with.
     VaultInfo {
         scope: Option<crate::vault::Scope>,
@@ -200,6 +250,10 @@ pub enum Response {
     BackupExported {
         items: usize,
     },
+    /// Answer to [`Request::Mandates`].
+    Mandates {
+        mandates: Vec<MandateInfo>,
+    },
     Ok,
     Error {
         code: ErrorCode,
@@ -222,8 +276,25 @@ pub struct LoginMatch {
     pub password: bool,
     /// Whether it has a one-time code (`totp` field).
     pub totp: bool,
-    /// Whether agents may fill it (`agents = "use"`, as sealed).
+    /// Whether agents may fill it (`agents = "use"` or `"fill"`, as sealed).
     pub agents: bool,
+}
+
+/// A confirmed mandate, without the card's values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MandateInfo {
+    /// The flow id the person confirmed; `agentpass revoke` takes it.
+    pub id: String,
+    pub vault: String,
+    pub key: String,
+    pub site: String,
+    #[serde(default)]
+    pub max_amount: Option<String>,
+    #[serde(default)]
+    pub purpose: Option<String>,
+    /// Reads of the card number left.
+    pub uses_left: u32,
+    pub expires_in_secs: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -803,6 +803,7 @@ fn item_detail(p: &DetailProps) -> Html {
             <p class="hint muted">
                 { match s.agents.as_deref() {
                     Some("use") => "Agents may use this item while the vault is unlocked.",
+                    Some("fill") => "The browser may fill this item into its site while the vault is unlocked; agents never see it.",
                     _ => "Agents cannot read this item; it is only shown here.",
                 } }
             </p>

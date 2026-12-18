@@ -807,3 +807,36 @@ fn sources_are_reachable_by_address_from_anywhere() {
     assert!(run(&["sources", "rm", "team"]).status.success());
     assert_ne!(code(&run(&["get", "team:production/DB_PASSWORD"])), 0);
 }
+
+#[test]
+fn narrowing_to_fill_mandates_and_the_audit_log() {
+    let mut sb = Sandbox::new();
+    sb.start_daemon();
+    sb.put("github", b"pw", None);
+    sb.run(&["meta", "github", "--type", "login", "--url", "https://github.com"], None);
+    sb.unlock(900);
+    // Accepting the new URL is a person's step; the daemon settles what
+    // was stored while locked, so it is readable here.
+    assert_eq!(sb.run(&["get", "github"], None).stdout, b"pw");
+
+    let out = sb.run(&["meta", "github", "--agents", "fill"], None);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(code(&sb.run(&["get", "github"], None)), 1);
+    let filled = sb.run(&["get", "github", "--url", "https://github.com/login"], None);
+    assert_eq!(filled.stdout, b"pw", "{}", String::from_utf8_lossy(&filled.stderr));
+
+    let mandates = sb.run(&["mandates", "--json"], None);
+    assert_eq!(mandates.stdout.trim_ascii(), b"[]");
+    assert_eq!(code(&sb.run(&["revoke", "nope"], None)), 4);
+
+    let audit = sb.run(&["audit", "--json"], None);
+    let audit: serde_json::Value = serde_json::from_slice(&audit.stdout).unwrap();
+    let events: Vec<&str> = audit
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["event"].as_str().unwrap())
+        .collect();
+    assert!(events.contains(&"narrow") && events.contains(&"fill"), "{events:?}");
+    assert!(!String::from_utf8_lossy(&sb.run(&["audit"], None).stdout).contains("pw "));
+}

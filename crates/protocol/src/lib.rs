@@ -291,7 +291,8 @@ pub struct SecretSummary {
     /// Names of the encrypted fields (never their values).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<String>,
-    /// Whether agents may use the item ("use" or "none").
+    /// What agents may do with the item: "use" (read it), "fill" (only into
+    /// the page of its URL) or "none".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agents: Option<String>,
 }

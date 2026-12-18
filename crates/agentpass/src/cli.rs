@@ -156,6 +156,8 @@ enum Command {
     /// Rename a secret or move it into another folder; with a folder as
     /// SOURCE (`prod/`), moves everything in it. Needs an unlocked vault
     /// (values are re-encrypted under their new names). Never overwrites.
+    /// `source:key` moves a single item into another vault (both unlocked;
+    /// an item agents may not read asks for a passkey).
     #[command(alias = "rename")]
     Mv {
         /// Secret name, or a folder ending in `/`.
@@ -257,6 +259,49 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Let agents pay with a card on one site, confirmed now with a passkey:
+    /// for the given number of payments and time, the browser may fill the
+    /// card into that site's checkout without asking again. Agents never see
+    /// the number. Prints the mandate id (for `revoke`).
+    Mandate {
+        /// The card, as `source:key` or a name in this vault.
+        card: String,
+        /// The shop (`shop.example` or its address); subdomains count.
+        #[arg(long)]
+        site: String,
+        /// The most a payment may cost (`50 EUR`); the agent and the
+        /// browser's checkout check it, the daemon only shows it.
+        #[arg(long, value_name = "AMOUNT")]
+        max: Option<String>,
+        /// How many payments (1 to 20).
+        #[arg(long, default_value_t = 1)]
+        uses: u32,
+        /// How long it holds (`2h`, `3d`; at most 7 days, ends on lock).
+        #[arg(long, default_value = "2h")]
+        valid: String,
+        /// What it is for, shown when confirming and in `mandates`.
+        #[arg(long)]
+        purpose: Option<String>,
+    },
+    /// The mandates that still hold (metadata only).
+    Mandates {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Withdraw a mandate before it runs out.
+    Revoke {
+        /// The id `mandate` printed (see `mandates`).
+        id: String,
+    },
+    /// What agents did with secrets: reads, fills, payments, changes.
+    /// Never shows a value.
+    Audit {
+        /// How many of the latest events.
+        #[arg(short = 'n', default_value_t = 50)]
+        n: usize,
+        #[arg(long)]
+        json: bool,
+    },
     /// Run a command with secrets in its environment.
     #[command(arg_required_else_help = true)]
     Run {
@@ -314,8 +359,10 @@ enum Command {
         /// Remove all labels.
         #[arg(long, conflicts_with = "labels")]
         clear_labels: bool,
-        /// Whether agents may read the values: use or none (default: use,
-        /// none for cards). A rule of the daemon, not encryption.
+        /// What agents may do with the values: use (read them: `get`, `run`),
+        /// fill (only into the page of the item's URL, never shown) or none
+        /// (default: use, none for cards; aliases get, run, deny). Sealed into
+        /// every value; widening asks for a passkey.
         #[arg(long, value_name = "ACCESS")]
         agents: Option<vault::AgentAccess>,
         #[arg(short, long)]
@@ -935,23 +982,30 @@ fn run(cli: Cli) -> Result<i32> {
             let before = v.file.secrets.get(&key).cloned();
             v.set_meta(&key, meta)
                 .map_err(|e| exit(EXIT_USAGE, format!("{e:#}")))?;
-            // Closing must outlast someone restoring the old `agents` line:
-            // the values get wrapped under a new item id.
-            let closes = before.as_ref().is_some_and(|b| {
-                b.agent_access() == vault::AgentAccess::Use && !b.fields.is_empty()
-            }) && v.file.secrets[&key].agent_access() == vault::AgentAccess::None;
-            if closes {
-                v.close_item(&key)?;
+            // The access is sealed into every value and signed: widening it
+            // is a person's decision (the daemon reseals after a passkey),
+            // narrowing to `fill` needs the vault key (the daemon, unlocked),
+            // closing needs nothing and must outlast someone restoring the
+            // old `agents` line (the values get wrapped under a new item id).
+            let was = before
+                .as_ref()
+                .filter(|b| !b.fields.is_empty())
+                .map(|b| b.agent_access());
+            let wanted = v.file.secrets[&key].agent_access();
+            let (opens, narrows) = match was {
+                Some(was) if was != wanted && wanted.allows(was) => (Some(wanted), None),
+                Some(was) if was != wanted && wanted != vault::AgentAccess::None => {
+                    (None, Some(wanted))
+                }
+                _ => (None, None),
+            };
+            if let (Some(was), vault::AgentAccess::None) = (was, wanted) {
+                if was != wanted {
+                    v.close_item(&key)?;
+                }
             }
-            // Opening values to agents is a person's decision: the access is
-            // sealed into every value, and only the daemon reseals it once
-            // someone confirmed with a passkey. Closing them needs no proof.
-            let opens = before.as_ref().is_some_and(|b| {
-                b.agent_access() == vault::AgentAccess::None && !b.fields.is_empty()
-            }) && v.file.secrets[&key].agent_access() == vault::AgentAccess::Use;
-            if opens {
-                v.file.secrets.get_mut(&key).expect("just set").agents =
-                    Some(vault::AgentAccess::None);
+            if opens.is_some() || narrows.is_some() {
+                v.file.secrets.get_mut(&key).expect("just set").agents = was;
             }
             v.save()?;
             drop(_guard);
@@ -964,14 +1018,28 @@ fn run(cli: Cli) -> Result<i32> {
                 },
                 v.name()
             );
-            if opens {
+            if let Some(access) = opens {
                 let client = Client::connect_or_spawn()?;
                 confirm_in_browser(
                     &client,
                     &v,
-                    ConfirmAction::OpenItem { key: key.clone() },
-                    "confirm that agents may use it",
+                    ConfirmAction::OpenItem {
+                        key: key.clone(),
+                        access: Some(access),
+                    },
+                    match access {
+                        vault::AgentAccess::Fill => "confirm that agents may fill it into its site",
+                        _ => "confirm that agents may use it",
+                    },
                 )?;
+            } else if let Some(access) = narrows {
+                let client = Client::existing().ok_or_else(|| locked(&v))?;
+                client.request(&Request::Narrow {
+                    vault_path: v.path.clone(),
+                    key: key.clone(),
+                    access,
+                })?;
+                eprintln!("Agents may now only {} {key}", access.as_str());
             } else if signed_change && !v.file.secrets[&key].fields.is_empty() {
                 // Type, URL and user name are signed; a change without the
                 // key closes the item until a person accepts it.
@@ -1281,6 +1349,68 @@ fn run(cli: Cli) -> Result<i32> {
             if let Some(final_key) = detail {
                 println!("{final_key}");
             }
+            Ok(EXIT_OK)
+        }
+        Command::Mv { from, to } if from.contains(':') || to.contains(':') => {
+            let registry = source::Registry::load()?;
+            let src = registry.resolve(vault_arg, &from)?;
+            let (dest, to_key) = match to.split_once(':') {
+                Some((name, key)) => {
+                    let s = registry.get(name).ok_or_else(|| {
+                        exit(
+                            EXIT_USAGE,
+                            format!("no source named {name:?}; `agentpass sources` lists them"),
+                        )
+                    })?;
+                    (s.load()?, key.to_owned())
+                }
+                None => (locate(vault_arg)?, to.clone()),
+            };
+            let to_key = if to_key.is_empty() || to_key.ends_with('/') {
+                let last = src.key.rsplit('/').next().unwrap_or(&src.key);
+                format!("{}{last}", to_key.trim_start_matches('/'))
+            } else {
+                to_key
+            };
+            if src.key.ends_with('/') {
+                return Err(exit(
+                    EXIT_USAGE,
+                    "between vaults, move one item at a time",
+                ));
+            }
+            let client = Client::existing().ok_or_else(|| locked(&src.vault))?;
+            let request = |grant: Option<String>| Request::Move {
+                from_vault: src.vault.path.clone(),
+                from_key: src.key.clone(),
+                to_vault: dest.path.clone(),
+                to_key: to_key.clone(),
+                grant,
+            };
+            match client.request(&request(None)) {
+                Err(e)
+                    if e.downcast_ref::<DaemonError>()
+                        .is_some_and(|d| d.code == ErrorCode::Declined) =>
+                {
+                    let grant = confirm_in_browser(
+                        &client,
+                        &src.vault,
+                        ConfirmAction::Reveal {
+                            key: src.key.clone(),
+                        },
+                        "confirm moving it",
+                    )?;
+                    client.request(&request(Some(grant)))?;
+                }
+                r => {
+                    r?;
+                }
+            }
+            eprintln!(
+                "Moved {}:{} -> {}:{to_key}",
+                src.source,
+                src.key,
+                registry.by_path(&dest.path).map_or_else(|| dest.name(), |s| s.name.clone())
+            );
             Ok(EXIT_OK)
         }
         Command::Mv { from, to } => {
@@ -1614,6 +1744,97 @@ fn run(cli: Cli) -> Result<i32> {
                 }
             }
             out.flush()?;
+            Ok(EXIT_OK)
+        }
+        Command::Mandate {
+            card,
+            site,
+            max,
+            uses,
+            valid,
+            purpose,
+        } => {
+            let source::Resolved { vault: v, key, .. } =
+                source::Registry::load()?.resolve(vault_arg, &card)?;
+            let valid = parse_duration(&valid).map_err(|e| exit(EXIT_USAGE, format!("{e:#}")))?;
+            let client = Client::connect_or_spawn()?;
+            let id = confirm_in_browser(
+                &client,
+                &v,
+                ConfirmAction::Mandate {
+                    key,
+                    site,
+                    max_amount: max,
+                    uses,
+                    valid_secs: valid.as_secs(),
+                    purpose,
+                },
+                "confirm the payment mandate",
+            )?;
+            println!("{id}");
+            Ok(EXIT_OK)
+        }
+        Command::Mandates { json } => {
+            let mandates = match Client::existing() {
+                Some(client) => match client.request(&Request::Mandates)? {
+                    Response::Mandates { mandates } => mandates,
+                    _ => bail!("unexpected daemon response"),
+                },
+                None => Vec::new(),
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&mandates)?);
+            } else if mandates.is_empty() {
+                eprintln!("No mandates.");
+            } else {
+                for m in &mandates {
+                    println!(
+                        "{}  {}:{}  {}  {} left  {}{}{}",
+                        m.id,
+                        m.vault,
+                        m.key,
+                        m.site,
+                        m.uses_left,
+                        humantime::format_duration(Duration::from_secs(m.expires_in_secs)),
+                        m.max_amount
+                            .as_deref()
+                            .map(|a| format!("  max {a}"))
+                            .unwrap_or_default(),
+                        m.purpose
+                            .as_deref()
+                            .map(|p| format!("  {p}"))
+                            .unwrap_or_default(),
+                    );
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        Command::Revoke { id } => {
+            let client = Client::existing()
+                .ok_or_else(|| exit(EXIT_USAGE, "the daemon is not running; no mandate holds"))?;
+            client.request(&Request::Revoke { id: id.clone() })?;
+            eprintln!("Revoked {id}");
+            Ok(EXIT_OK)
+        }
+        Command::Audit { n, json } => {
+            let dir = source::default_dir()
+                .ok_or_else(|| exit(EXIT_USAGE, "no config directory"))?;
+            let events = crate::audit::tail(&dir, n)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&events)?);
+            } else {
+                for e in &events {
+                    let mut line = format!("{}  {:<12}", e.at, e.event);
+                    for part in [&e.vault, &e.key, &e.field, &e.site, &e.mandate, &e.detail]
+                        .into_iter()
+                        .flatten()
+                    {
+                        line.push_str("  ");
+                        line.push_str(part);
+                    }
+                    println!("{line}");
+                }
+            }
             Ok(EXIT_OK)
         }
         Command::Run { env, command } => {

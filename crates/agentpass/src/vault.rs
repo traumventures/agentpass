@@ -196,29 +196,49 @@ impl std::str::FromStr for ItemType {
     }
 }
 
-/// Whether agents may read an item's fields through the daemon. Bound into
-/// every `ap3:` field, so editing the declaration in the file can close an
-/// item but never open one (see [`Opened::access`]).
+/// What agents may do with an item's fields through the daemon. Bound into
+/// every `ap3:` field, so editing the declaration in the file can narrow an
+/// item's access but never widen it (see [`Opened::access`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentAccess {
+    /// Read the values (`get`, `run`).
     Use,
+    /// Only have the daemon fill them into a page whose address matches the
+    /// item's signed URL; agents never see the values.
+    Fill,
     None,
 }
 
 impl AgentAccess {
-    /// The other value: what a field sealed for one access is tried with
-    /// when the declared access does not open it.
-    fn other(self) -> Self {
+    pub const ALL: [AgentAccess; 3] = [AgentAccess::Use, AgentAccess::Fill, AgentAccess::None];
+
+    fn rank(self) -> u8 {
         match self {
-            AgentAccess::Use => AgentAccess::None,
-            AgentAccess::None => AgentAccess::Use,
+            AgentAccess::None => 0,
+            AgentAccess::Fill => 1,
+            AgentAccess::Use => 2,
+        }
+    }
+
+    /// Whether this access includes `need` (`Use` includes `Fill`).
+    pub fn allows(self, need: AgentAccess) -> bool {
+        self.rank() >= need.rank()
+    }
+
+    /// The narrower of the two.
+    pub fn min(self, other: AgentAccess) -> AgentAccess {
+        if self.rank() <= other.rank() {
+            self
+        } else {
+            other
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
             AgentAccess::Use => "use",
+            AgentAccess::Fill => "fill",
             AgentAccess::None => "none",
         }
     }
@@ -226,11 +246,13 @@ impl AgentAccess {
 
 impl std::str::FromStr for AgentAccess {
     type Err = anyhow::Error;
+    /// `get`/`run` and `deny` are the names the CLI uses for `use` and `none`.
     fn from_str(s: &str) -> Result<Self> {
         match s {
-            "use" => Ok(AgentAccess::Use),
-            "none" => Ok(AgentAccess::None),
-            _ => bail!("unknown agent access {s:?} (use or none)"),
+            "use" | "get" | "run" => Ok(AgentAccess::Use),
+            "fill" => Ok(AgentAccess::Fill),
+            "none" | "deny" => Ok(AgentAccess::None),
+            _ => bail!("unknown agent access {s:?} (use, fill or none)"),
         }
     }
 }
@@ -490,8 +512,8 @@ impl Vault {
         )?)
     }
 
-    /// What agents may do with an item: [`AgentAccess::Use`] only if it is
-    /// declared and every field was sealed with it.
+    /// What agents may do with an item: the declared access, narrowed to
+    /// what every field was sealed with.
     pub fn effective_access(&self, key: &PrivateKey, name: &str) -> Result<AgentAccess> {
         let item = self
             .file
@@ -524,6 +546,43 @@ impl Vault {
         sign_item(key, &vault_id, &mut next);
         self.file.secrets.insert(name.to_owned(), next);
         Ok(())
+    }
+
+    /// Every field of an item, decrypted (for moving it to another vault).
+    pub fn open_values(&self, key: &PrivateKey, name: &str) -> Result<Vec<(String, SecureBuf)>> {
+        let item = self
+            .file
+            .secrets
+            .get(name)
+            .ok_or_else(|| anyhow!("no item named {name:?}"))?;
+        let opened = open_all(key, &self.public_key()?, self.id(), name, item)?;
+        Ok(opened.into_iter().map(|(f, v, _)| (f, v)).collect())
+    }
+
+    /// Adds an item with `template`'s metadata and `values` under a new id,
+    /// sealed for `access` and signed. Fails if `name` is taken.
+    pub fn insert_item(
+        &mut self,
+        key: &PrivateKey,
+        name: &str,
+        template: &Item,
+        values: &[(String, SecureBuf)],
+        access: AgentAccess,
+    ) -> Result<()> {
+        validate_key_name(name)?;
+        if self.file.secrets.contains_key(name) {
+            bail!("{name} already exists in vault {}", self.name());
+        }
+        let mut item = template.clone();
+        item.id = new_item_id();
+        item.fields.clear();
+        item.sig = None;
+        item.agents = Some(access);
+        self.file.secrets.insert(name.to_owned(), item);
+        for (field, value) in values {
+            self.set_field(name, field, value.as_slice())?;
+        }
+        self.reseal_item(key, name, access)
     }
 
     /// Accepts an item's metadata as it is (after a person confirmed it):
@@ -568,11 +627,11 @@ impl Vault {
     ///   locked; fields sealed otherwise (a value stored without the key is
     ///   sealed closed) are resealed.
     /// - Not signed, but `trust_declared` (the vault was never signed, see
-    ///   [`Vault::meta_state`]): the declaration, unless it opens a field
-    ///   sealed closed. Signed.
-    /// - Never signed (stored without the key): open to agents only if
-    ///   declared and every field is sealed open (nothing an agent could not
-    ///   already read), then signed.
+    ///   [`Vault::meta_state`]): the declaration, narrowed to the narrowest
+    ///   access a field is sealed with. Signed.
+    /// - Never signed (stored without the key): the declared access only if
+    ///   every field is sealed with it (nothing an agent could not already
+    ///   do), then signed.
     /// - Otherwise (a signature that does not match): closed and left
     ///   unverified until a person accepts it.
     pub fn settle_item(
@@ -597,16 +656,21 @@ impl Vault {
             MetaCheck::Valid if any_closed => (AgentAccess::None, true),
             MetaCheck::Valid => (declared, true),
             MetaCheck::Missing if trust_declared => {
-                let shut = any_closed
-                    || (declared == AgentAccess::Use
-                        && seals.contains(&Seal::Sealed(AgentAccess::None)));
-                (if shut { AgentAccess::None } else { declared }, true)
+                let target = if any_closed {
+                    AgentAccess::None
+                } else {
+                    seals.iter().fold(declared, |acc, s| match s {
+                        Seal::Sealed(a) => acc.min(*a),
+                        _ => acc,
+                    })
+                };
+                (target, true)
             }
             MetaCheck::Missing
-                if declared == AgentAccess::Use
-                    && seals.iter().all(|s| *s == Seal::Sealed(AgentAccess::Use)) =>
+                if declared != AgentAccess::None
+                    && seals.iter().all(|s| *s == Seal::Sealed(declared)) =>
             {
-                (AgentAccess::Use, true)
+                (declared, true)
             }
             _ => (AgentAccess::None, false),
         };
@@ -881,14 +945,10 @@ impl Vault {
             let opened = open_all(old, &old_public, &vault_id, name, item)?;
             let seals: Vec<Seal> = opened.iter().map(|(_, _, s)| s.clone()).collect();
             let check = item_check(old, &vault_id, item, &seals);
-            let open = item.agent_access() == AgentAccess::Use
-                && check != MetaCheck::Invalid
-                && seals.iter().all(|s| *s == Seal::Sealed(AgentAccess::Use));
-            let access = if open {
-                AgentAccess::Use
-            } else {
-                AgentAccess::None
-            };
+            let declared = item.agent_access();
+            let keep = check != MetaCheck::Invalid
+                && seals.iter().all(|s| *s == Seal::Sealed(declared));
+            let access = if keep { declared } else { AgentAccess::None };
             if item.id.is_empty() {
                 item.id = new_item_id();
             }
@@ -985,7 +1045,7 @@ fn item_check(key: &PrivateKey, vault_id: &str, item: &Item, seals: &[Seal]) -> 
         .iter()
         .all(|s| matches!(s, Seal::Closed { signed_id: i } if i == signed_id));
     let signed = same
-        && [AgentAccess::Use, AgentAccess::None]
+        && AgentAccess::ALL
             .into_iter()
             .any(|a| crypto::verify_meta_mac(key, &item_parts(vault_id, signed_id, item, a), sig));
     if signed {
@@ -1054,20 +1114,23 @@ fn open_raw(
         sealed,
     ) {
         Ok(value) => Ok((value, Seal::Sealed(declared))),
-        Err(first) => {
-            let other = declared.other();
-            crypto::open_field(
-                key,
-                public,
-                vault_id,
-                item_id,
-                field,
-                other.as_str(),
-                sealed,
-            )
-            .map(|v| (v, Seal::Sealed(other)))
-            .map_err(|_| first)
-        }
+        Err(first) => AgentAccess::ALL
+            .into_iter()
+            .filter(|a| *a != declared)
+            .find_map(|other| {
+                crypto::open_field(
+                    key,
+                    public,
+                    vault_id,
+                    item_id,
+                    field,
+                    other.as_str(),
+                    sealed,
+                )
+                .ok()
+                .map(|v| (v, Seal::Sealed(other)))
+            })
+            .ok_or(first),
     }
 }
 
@@ -1122,9 +1185,9 @@ fn reseal_fields(
 /// A decrypted field and what agents may do with it.
 pub struct Opened {
     pub value: SecureBuf,
-    /// The declared access if the field was sealed with it, otherwise
-    /// [`AgentAccess::None`]: whoever can write the file can change the
-    /// declaration, not the sealed binding. `ap1:`/`ap2:` fields carry no
+    /// The narrower of the declared access and the one the field was sealed
+    /// with ([`AgentAccess::None`] if the signature does not match): whoever
+    /// can write the file can change the declaration, not the sealed binding. `ap1:`/`ap2:` fields carry no
     /// binding and count as closed until the next unlock reseals them.
     pub access: AgentAccess,
 }
@@ -1142,21 +1205,15 @@ pub(crate) fn open_sealed(
     let (value, seal) = open_raw(
         key, public, vault_id, name, &item.id, declared, field, sealed, 0,
     )?;
-    let open = declared == AgentAccess::Use
-        && seal == Seal::Sealed(AgentAccess::Use)
-        && item_sig(key, vault_id, item) != MetaCheck::Invalid;
-    Ok(Opened {
-        value,
-        access: if open {
-            AgentAccess::Use
-        } else {
-            AgentAccess::None
-        },
-    })
+    let access = match seal {
+        _ if item_sig(key, vault_id, item) == MetaCheck::Invalid => AgentAccess::None,
+        Seal::Sealed(sealed) => declared.min(sealed),
+        Seal::Legacy | Seal::Closed { .. } => AgentAccess::None,
+    };
+    Ok(Opened { value, access })
 }
 
-/// [`AgentAccess::Use`] only if `item` declares it and every field opens
-/// with it.
+/// The declared access, narrowed to what every field opens with.
 pub(crate) fn effective_access(
     key: &PrivateKey,
     public: &[u8; KEY_LEN],
@@ -1164,14 +1221,13 @@ pub(crate) fn effective_access(
     name: &str,
     item: &Item,
 ) -> Result<AgentAccess> {
+    let mut access = item.agent_access();
     for (field, sealed) in &item.fields {
         let opened = open_sealed(key, public, vault_id, name, item, field, sealed)
             .with_context(|| format!("{name}.{field}"))?;
-        if opened.access == AgentAccess::None {
-            return Ok(AgentAccess::None);
-        }
+        access = access.min(opened.access);
     }
-    Ok(item.agent_access())
+    Ok(access)
 }
 
 /// Parses a vault file of any supported version into the version 2 model.

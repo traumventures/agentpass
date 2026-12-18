@@ -20,6 +20,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use zeroize::Zeroizing;
 
+use crate::audit;
 use crate::crypto::{self, PrivateKey, KEY_LEN, PRF_LEN};
 use crate::ipc::{self, ConfirmAction, ErrorCode, FlowState, Request, Response, VaultStatus};
 use crate::secmem::{self, SecureBuf};
@@ -34,6 +35,11 @@ const FLOW_MAX_ATTEMPTS: u32 = 5;
 const RESULT_TTL: Duration = Duration::from_secs(3600);
 /// How long a confirmed read or enroll stays usable.
 const GRANT_TTL: Duration = Duration::from_secs(5 * 60);
+/// The longest a mandate may run.
+const MANDATE_MAX: Duration = Duration::from_secs(7 * 24 * 3600);
+const MANDATE_MAX_USES: u32 = 20;
+/// How long the other card fields stay readable after the last use.
+const MANDATE_TAIL: Duration = Duration::from_secs(2 * 60);
 const DEFAULT_IDLE_EXIT: Duration = Duration::from_secs(30 * 60);
 
 macro_rules! log {
@@ -100,6 +106,8 @@ struct Grant {
     action: ConfirmAction,
     key: PrivateKey,
     expires: Instant,
+    /// Reads of the card number a mandate still allows (0 for the rest).
+    uses_left: u32,
 }
 
 /// Result of a successful flow step.
@@ -203,6 +211,13 @@ impl Daemon {
 
     pub fn web_url(&self) -> String {
         format!("http://localhost:{}", self.port)
+    }
+
+    /// Records `event` in the audit log (not in tests).
+    fn audit(&self, event: &audit::Event) {
+        if let Some(dir) = &self.known {
+            audit::record(dir, event);
+        }
     }
 
     fn touch(&self) {
@@ -489,6 +504,55 @@ impl Daemon {
                         format!("{key} has no field {field:?}"),
                     ));
                 }
+                let mut event = audit::Event::new("get");
+                event.vault = Some(v.name());
+                event.key = Some(key.clone());
+                event.field = Some(field.clone());
+                event.site = url.as_deref().and_then(crate::site::origin).map(|(_, h)| h);
+                let decline = |event: &mut audit::Event, message: String| {
+                    event.event = "declined".into();
+                    event.detail = Some(message.clone());
+                    self.audit(event);
+                    Fail::new(ErrorCode::Declined, message)
+                };
+                // A card goes into a page only under a mandate a person
+                // confirmed for that site, whatever agents may do with it.
+                if let (Some(page), vault::ItemType::Card, None) =
+                    (url.as_deref(), item.kind, grant.as_deref())
+                {
+                    let mut st = self.lock_state();
+                    let Some(id) = find_mandate(&st, v.id(), &key, page, &field) else {
+                        drop(st);
+                        return Err(decline(
+                            &mut event,
+                            format!(
+                                "{key} is a card: filling it needs a mandate for this site; a \
+                                 person grants one with `agentpass mandate {key} --site <site> \
+                                 --max <amount>` and a passkey"
+                            ),
+                        ));
+                    };
+                    let opened = v
+                        .open_field(&st.grants[&id].key, &key, &field)
+                        .map_err(|e| Fail::internal(format!("{key}.{field}: {e}")))?;
+                    event.event = "fill".into();
+                    event.mandate = Some(id.clone());
+                    if field == "number" {
+                        let g = st.grants.get_mut(&id).expect("found above");
+                        g.uses_left = g.uses_left.saturating_sub(1);
+                        if g.uses_left == 0 {
+                            // The other card fields stay for the rest of the
+                            // checkout form.
+                            g.expires = g.expires.min(Instant::now() + MANDATE_TAIL);
+                        }
+                        event.event = "mandate_used".into();
+                        event.detail = Some(format!("{} use(s) left", g.uses_left));
+                    }
+                    drop(st);
+                    self.audit(&event);
+                    let plain = opened.value;
+                    return Ok((Response::Secret { len: plain.len() }, Some(plain)));
+                }
                 let st = self.lock_state();
                 // A confirmed read opens the item whatever agents may do
                 // with it, and works while the vault is locked.
@@ -518,24 +582,49 @@ impl Daemon {
                     Some(g) => &g.key,
                     None => &st.unlocked.get(v.id()).ok_or_else(|| locked_fail(&v))?.key,
                 };
-                if let Some(page) = url.as_deref() {
-                    fill_allowed(&v, vault_key, &key, item, page)?;
-                }
                 let opened = v
                     .open_field(vault_key, &key, &field)
                     .map_err(|e| Fail::internal(format!("{key}.{field}: {e}")))?;
-                drop(st);
                 // The sealed binding decides, not the declaration in the
-                // file: whoever can write it can close an item, not open it.
-                if !is_granted && opened.access == AgentAccess::None {
-                    return Err(Fail::new(
-                        ErrorCode::Declined,
+                // file: whoever can write it can narrow an item, not widen it.
+                let access = opened.access;
+                if let Some(page) = url.as_deref() {
+                    if item.kind == vault::ItemType::Login
+                        || (!is_granted && access != AgentAccess::Use)
+                    {
+                        if let Err(why) = url_signed_for(&v, vault_key, &key, item, page) {
+                            drop(st);
+                            return Err(decline(&mut event, why));
+                        }
+                    }
+                }
+                drop(st);
+                let need = if url.is_some() {
+                    AgentAccess::Fill
+                } else {
+                    AgentAccess::Use
+                };
+                if !is_granted && !access.allows(need) {
+                    let message = if access == AgentAccess::Fill {
+                        format!(
+                            "{key} may only be filled into its site (agents = \"fill\"); agents \
+                             never read it, the browser fills it"
+                        )
+                    } else {
                         format!(
                             "{key} is not available to agents (agents = \"none\"); a person can \
                              read it with `agentpass get --reveal` and a passkey"
-                        ),
-                    ));
+                        )
+                    };
+                    return Err(decline(&mut event, message));
                 }
+                event.event = match (is_granted, url.is_some()) {
+                    (true, _) => "reveal",
+                    (false, true) => "fill",
+                    (false, false) => "get",
+                }
+                .into();
+                self.audit(&event);
                 let plain = opened.value;
                 Ok((Response::Secret { len: plain.len() }, Some(plain)))
             }
@@ -572,6 +661,190 @@ impl Daemon {
                 drop(st);
                 v.save()?;
                 log!("renamed {n} secret(s) in vault {}", v.name());
+                Ok((Response::Ok, None))
+            }
+            Request::Narrow {
+                vault_path,
+                key: item,
+                access,
+            } => {
+                let path = load_vault(&vault_path)?.path;
+                self.reap();
+                let st = self.lock_state();
+                let _guard = vault::lock_for_update(&path)?;
+                let mut v = load_vault(&path)?;
+                if access == AgentAccess::None {
+                    v.close_item(&item)
+                        .map_err(|e| Fail::new(ErrorCode::NotFound, format!("{e:#}")))?;
+                } else {
+                    let u = st.unlocked.get(v.id()).ok_or_else(|| locked_fail(&v))?;
+                    let status = v
+                        .item_status(&u.key, &item)
+                        .map_err(|e| Fail::new(ErrorCode::NotFound, format!("{e:#}")))?;
+                    if status != vault::MetaCheck::Valid {
+                        return Err(Fail::invalid(format!(
+                            "{item} is not confirmed yet; accept it first (`agentpass verify`)"
+                        )));
+                    }
+                    let now = v
+                        .effective_access(&u.key, &item)
+                        .map_err(|e| Fail::internal(format!("{e:#}")))?;
+                    if !now.allows(access) {
+                        return Err(Fail::new(
+                            ErrorCode::Declined,
+                            format!(
+                                "agents may only {} {item}; widening it needs a passkey",
+                                now.as_str()
+                            ),
+                        ));
+                    }
+                    v.reseal_item(&u.key, &item, access)
+                        .map_err(|e| Fail::internal(format!("{e:#}")))?;
+                }
+                drop(st);
+                v.save()?;
+                let mut event = audit::Event::new("narrow");
+                event.vault = Some(v.name());
+                event.key = Some(item.clone());
+                event.detail = Some(access.as_str().to_owned());
+                self.audit(&event);
+                log!("agents may {} {item} in vault {}", access.as_str(), v.name());
+                Ok((Response::Ok, None))
+            }
+            Request::Move {
+                from_vault,
+                from_key,
+                to_vault,
+                to_key,
+                grant,
+            } => {
+                let from = load_vault(&from_vault)?;
+                let to = load_vault(&to_vault)?;
+                if from.path == to.path || from.id() == to.id() {
+                    return Err(Fail::invalid(
+                        "both are the same vault; use `agentpass mv` to rename within it",
+                    ));
+                }
+                let (from_id, from_path, to_path) =
+                    (from.id().to_owned(), from.path.clone(), to.path.clone());
+                drop((from, to));
+                self.reap();
+                let granted = self.take_grant(grant.as_deref(), &from_id, |a| {
+                    matches!(a, ConfirmAction::Reveal { key } if *key == from_key)
+                })?;
+                let st = self.lock_state();
+                // One lock per directory, always in the same order.
+                let mut dirs = vec![from_path.clone(), to_path.clone()];
+                dirs.sort_by(|a, b| a.parent().cmp(&b.parent()));
+                dirs.dedup_by(|a, b| a.parent() == b.parent());
+                let _guards = dirs
+                    .iter()
+                    .map(|d| vault::lock_for_update(d))
+                    .collect::<Result<Vec<_>>>()?;
+                let mut src = load_vault(&from_path)?;
+                let mut dest = load_vault(&to_path)?;
+                let src_key = &st.unlocked.get(src.id()).ok_or_else(|| locked_fail(&src))?.key;
+                let dest_key = &st
+                    .unlocked
+                    .get(dest.id())
+                    .ok_or_else(|| locked_fail(&dest))?
+                    .key;
+                let template = src.file.secrets.get(&from_key).cloned().ok_or_else(|| {
+                    Fail::new(
+                        ErrorCode::NotFound,
+                        format!("no secret named {from_key:?} in vault {}", src.name()),
+                    )
+                })?;
+                // An unconfirmed item arrives closed: its access is not signed.
+                let access = if src
+                    .item_status(src_key, &from_key)
+                    .map_err(|e| Fail::internal(format!("{e:#}")))?
+                    == vault::MetaCheck::Valid
+                {
+                    src.effective_access(src_key, &from_key)
+                        .map_err(|e| Fail::internal(format!("{e:#}")))?
+                } else {
+                    AgentAccess::None
+                };
+                if access != AgentAccess::Use && granted.is_none() {
+                    return Err(Fail::new(
+                        ErrorCode::Declined,
+                        format!("agents may not read {from_key}; moving it needs a passkey"),
+                    ));
+                }
+                let values = src
+                    .open_values(src_key, &from_key)
+                    .map_err(|e| Fail::internal(format!("{e:#}")))?;
+                dest.insert_item(dest_key, &to_key, &template, &values, access)
+                    .map_err(|e| Fail::invalid(format!("{e:#}")))?;
+                drop(st);
+                // Destination first: a crash in between leaves a copy, never nothing.
+                dest.save()?;
+                src.file.secrets.remove(&from_key);
+                src.save()?;
+                let mut event = audit::Event::new("move");
+                event.vault = Some(src.name());
+                event.key = Some(from_key.clone());
+                event.detail = Some(format!("to {}:{to_key}", dest.name()));
+                self.audit(&event);
+                log!(
+                    "moved {from_key} from vault {} to {}:{to_key}",
+                    src.name(),
+                    dest.name()
+                );
+                Ok((Response::Ok, None))
+            }
+            Request::Mandates => {
+                self.reap();
+                let st = self.lock_state();
+                let now = Instant::now();
+                let mut mandates: Vec<_> = st
+                    .grants
+                    .iter()
+                    .filter_map(|(id, g)| {
+                        let ConfirmAction::Mandate {
+                            key,
+                            site,
+                            max_amount,
+                            purpose,
+                            ..
+                        } = &g.action
+                        else {
+                            return None;
+                        };
+                        Some(ipc::MandateInfo {
+                            id: id.clone(),
+                            vault: st
+                                .unlocked
+                                .get(&g.vault_id)
+                                .map_or_else(|| g.vault_id.clone(), |u| u.name.clone()),
+                            key: key.clone(),
+                            site: site.clone(),
+                            max_amount: max_amount.clone(),
+                            purpose: purpose.clone(),
+                            uses_left: g.uses_left,
+                            expires_in_secs: g.expires.saturating_duration_since(now).as_secs(),
+                        })
+                    })
+                    .collect();
+                mandates.sort_by_key(|m| m.expires_in_secs);
+                Ok((Response::Mandates { mandates }, None))
+            }
+            Request::Revoke { id } => {
+                let mut st = self.lock_state();
+                let Some(g) = st.grants.remove(&id) else {
+                    return Err(Fail::new(
+                        ErrorCode::NotFound,
+                        format!("no confirmation {id:?} (expired, used or revoked)"),
+                    ));
+                };
+                drop(st);
+                let mut event = audit::Event::new("revoke");
+                event.mandate = Some(id);
+                if let ConfirmAction::Mandate { key, .. } = &g.action {
+                    event.key = Some(key.clone());
+                }
+                self.audit(&event);
                 Ok((Response::Ok, None))
             }
             Request::Verify { vault_path } => {
@@ -1276,12 +1549,50 @@ fn describe(v: &Vault, action: &ConfirmAction) -> (String, Option<String>) {
                     .into(),
             ),
         ),
-        ConfirmAction::OpenItem { key } => (
-            format!("Let agents use {key} in vault {name}"),
-            Some(
-                "Agents can then read it whenever the vault is unlocked, until someone closes it again."
-                    .into(),
+        ConfirmAction::OpenItem { key, access } => match access.unwrap_or(AgentAccess::Use) {
+            AgentAccess::Use => (
+                format!("Let agents use {key} in vault {name}"),
+                Some(
+                    "Agents can then read it whenever the vault is unlocked, until someone closes it again."
+                        .into(),
+                ),
             ),
+            AgentAccess::Fill => (
+                format!("Let agents fill {key} into its site, vault {name}"),
+                Some(format!(
+                    "The browser can then fill it into {} whenever the vault is unlocked; agents never see it.",
+                    v.file
+                        .secrets
+                        .get(key)
+                        .and_then(|i| i.url.as_deref())
+                        .unwrap_or("the site of its URL")
+                )),
+            ),
+            AgentAccess::None => (format!("Close {key} in vault {name} to agents"), None),
+        },
+        ConfirmAction::Mandate {
+            key,
+            site,
+            max_amount,
+            uses,
+            valid_secs,
+            purpose,
+        } => (
+            format!("Let agents pay with {key} on {site}"),
+            Some(format!(
+                "{}{} {} for {}. Only on {site}; agents never see the card number, the browser fills it.{}",
+                match max_amount {
+                    Some(m) => format!("Up to {m}, "),
+                    None => "No amount limit, ".into(),
+                },
+                if *uses == 1 { "one payment".to_owned() } else { format!("{uses} payments") },
+                "allowed",
+                humantime::format_duration(Duration::from_secs(*valid_secs).min(MANDATE_MAX)),
+                purpose
+                    .as_deref()
+                    .map(|p| format!(" Purpose: {p}."))
+                    .unwrap_or_default()
+            )),
         ),
         ConfirmAction::VaultInfo { scope, owners } => (
             format!("Change who vault {name} belongs to"),
@@ -1385,8 +1696,10 @@ fn describe_items(v: &Vault, keys: &[String]) -> String {
         if let Some(u) = &item.username {
             s.push_str(&format!(", {u}"));
         }
-        if item.agent_access() == AgentAccess::Use {
-            s.push_str(", agents can use it");
+        match item.agent_access() {
+            AgentAccess::Use => s.push_str(", agents can use it"),
+            AgentAccess::Fill => s.push_str(", agents can fill it into its site"),
+            AgentAccess::None => {}
         }
         s.push(')');
         parts.push(s);
@@ -1401,7 +1714,47 @@ fn describe_items(v: &Vault, keys: &[String]) -> String {
 /// Rejects an action that cannot succeed before a person is asked.
 fn check_action(v: &Vault, action: &ConfirmAction) -> Result<(), Fail> {
     match action {
-        ConfirmAction::Reveal { key } | ConfirmAction::OpenItem { key } => {
+        ConfirmAction::Mandate {
+            key,
+            site,
+            max_amount,
+            uses,
+            valid_secs,
+            purpose,
+        } => {
+            let item = v.file.secrets.get(key).ok_or_else(|| {
+                Fail::new(
+                    ErrorCode::NotFound,
+                    format!("no secret named {key:?} in {}", v.path.display()),
+                )
+            })?;
+            if item.kind != vault::ItemType::Card {
+                return Err(Fail::invalid(format!(
+                    "{key} is not a card; mandates are for paying with cards"
+                )));
+            }
+            if crate::site::origin(site).is_none() || site.chars().any(char::is_control) {
+                return Err(Fail::invalid(format!("{site:?} is not a site (shop.example)")));
+            }
+            if !(1..=MANDATE_MAX_USES).contains(uses) {
+                return Err(Fail::invalid(format!(
+                    "uses: 1 to {MANDATE_MAX_USES}"
+                )));
+            }
+            if *valid_secs == 0 {
+                return Err(Fail::invalid("a mandate needs a validity"));
+            }
+            let printable = |t: &Option<String>| {
+                t.as_deref()
+                    .is_none_or(|t| t.len() <= 200 && !t.chars().any(char::is_control))
+            };
+            if !printable(max_amount) || !printable(purpose) {
+                return Err(Fail::invalid(
+                    "amount and purpose: at most 200 printable characters",
+                ));
+            }
+        }
+        ConfirmAction::Reveal { key } | ConfirmAction::OpenItem { key, .. } => {
             if !v.file.secrets.contains_key(key) {
                 return Err(Fail::new(
                     ErrorCode::NotFound,
@@ -1526,15 +1879,50 @@ fn confirm(st: &mut State, token: &str, credential_id: &str, prf: &[u8]) -> Resu
                     action: action.clone(),
                     key,
                     expires: Instant::now() + GRANT_TTL,
+                    uses_left: 0,
                 },
             );
             format!("Confirmed with \"{label}\"")
         }
-        ConfirmAction::OpenItem { key: item } => {
-            v.reseal_item(&key, item, AgentAccess::Use)
+        ConfirmAction::Mandate {
+            key: item,
+            site,
+            uses,
+            valid_secs,
+            ..
+        } => {
+            check_action(&v, &action)?;
+            let valid = Duration::from_secs(*valid_secs).min(MANDATE_MAX);
+            let message = format!(
+                "Agents may pay with {item} on {site} ({uses} time(s), for {}; confirmed with \"{label}\")",
+                humantime::format_duration(valid)
+            );
+            st.grants.insert(
+                flow_id,
+                Grant {
+                    vault_id,
+                    action: action.clone(),
+                    key,
+                    expires: Instant::now() + valid,
+                    uses_left: *uses,
+                },
+            );
+            message
+        }
+        ConfirmAction::OpenItem { key: item, access } => {
+            let access = access.unwrap_or(AgentAccess::Use);
+            v.reseal_item(&key, item, access)
                 .map_err(|e| Fail::invalid(format!("{e:#}")))?;
             v.save()?;
-            format!("Agents can use {item} in vault {name} (confirmed with \"{label}\")")
+            match access {
+                AgentAccess::Use => {
+                    format!("Agents can use {item} in vault {name} (confirmed with \"{label}\")")
+                }
+                AgentAccess::Fill => format!(
+                    "Agents can fill {item} into its site, vault {name} (confirmed with \"{label}\")"
+                ),
+                AgentAccess::None => format!("Closed {item} in vault {name} to agents"),
+            }
         }
         ConfirmAction::VaultInfo { scope, owners } => {
             require_verified(&v, &key)?;
@@ -2146,30 +2534,43 @@ async fn handle_conn(d: &Daemon, mut stream: UnixStream) -> Result<()> {
     Ok(())
 }
 
-/// Autofill reads only a login whose URL, as signed with the vault key,
-/// names the page's site: a page (or an agent on it) cannot ask for the
+/// Filling into a page needs the item's URL, as signed with the vault key,
+/// to name the page's site: a page (or an agent on it) cannot ask for the
 /// password of another site, and editing the file cannot redirect it.
-fn fill_allowed(
+fn url_signed_for(
     v: &Vault,
     key: &PrivateKey,
     name: &str,
     item: &vault::Item,
     page: &str,
-) -> Result<(), Fail> {
-    let declined = |why: &str| Err(Fail::new(ErrorCode::Declined, format!("{name}: {why}")));
-    if item.kind != vault::ItemType::Login {
-        return declined("only logins are filled into pages");
-    }
+) -> Result<(), String> {
+    let declined = |why: &str| Err(format!("{name}: {why}"));
     let Some(item_url) = item.url.as_deref().filter(|u| !u.trim().is_empty()) else {
-        return declined("the login has no URL");
+        return declined("it has no URL, so it is filled into no page");
     };
     if !crate::site::matches(item_url, page) {
-        return declined("the login is for another site");
+        return declined("it is for another site");
     }
     match v.item_status(key, name) {
         Ok(vault::MetaCheck::Valid) => Ok(()),
         _ => declined("its URL is not signed; accept it with `agentpass verify --accept`"),
     }
+}
+
+/// A valid mandate for card `key` that covers `page`; reading the number
+/// needs a use left.
+fn find_mandate(st: &State, vault_id: &str, key: &str, page: &str, field: &str) -> Option<String> {
+    let now = Instant::now();
+    st.grants
+        .iter()
+        .filter(|(_, g)| g.vault_id == vault_id && g.expires > now)
+        .filter(|(_, g)| field != "number" || g.uses_left > 0)
+        .filter(|(_, g)| {
+            matches!(&g.action, ConfirmAction::Mandate { key: k, site, .. }
+                if k == key && crate::site::matches(site, page))
+        })
+        .min_by_key(|(_, g)| g.expires)
+        .map(|(id, _)| id.clone())
 }
 
 /// The signed logins of an unlocked vault that fit `page`.
@@ -2190,7 +2591,9 @@ fn matching_logins(v: &Vault, key: &PrivateKey, page: &str) -> Vec<ipc::LoginMat
                 username: item.username.clone(),
                 password: item.fields.contains_key("password"),
                 totp: item.fields.contains_key("totp"),
-                agents: v.effective_access(key, name).ok() == Some(AgentAccess::Use),
+                agents: v
+                    .effective_access(key, name)
+                    .is_ok_and(|a| a.allows(AgentAccess::Fill)),
             })
         })
         .collect();

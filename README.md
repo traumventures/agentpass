@@ -67,9 +67,9 @@ Set up agentpass (https://github.com/traumventures/agentpass) for me and show me
 | `request KEY [-d DESC] [--reason R]` | Ask the user for a secret (`wait` prints the final name they chose) |
 | `generate KEY [-d DESC] [-l LEN] [--charset C] [-- cmd]` | Store a random value without unlocking; optionally hand it to `cmd` as env var (kept only if `cmd` succeeds) |
 | `cmd \| set KEY [--field F] [-d DESC]` | Store a value from stdin without unlocking |
-| `meta KEY [--type T] [--url U] [--username N] [--label L]… [--agents use\|none]` | Plain-text metadata of an item (login, card, note, totp, secret); works while locked. Opening an item to agents (`--agents use`, or a `--type` whose default is `use`) asks for a passkey in the browser |
+| `meta KEY [--type T] [--url U] [--username N] [--label L]… [--agents use\|fill\|none]` | Plain-text metadata of an item (login, card, note, totp, secret); works while locked. Widening what agents may do (`--agents use` or `fill` on a narrower item, or a `--type` whose default is `use`) asks for a passkey in the browser; `--agents fill` on a `use` item needs the vault unlocked, `none` works always |
 | `edit` | Passkey-protected editor: add, change, rename, delete secrets and folders |
-| `mv FROM TO` | Rename or move a secret or folder (`prod/`); needs an unlocked vault, never overwrites |
+| `mv FROM TO` | Rename or move a secret or folder (`prod/`); needs an unlocked vault, never overwrites. `mv src:KEY dst:[NEW]` moves one item into another vault (both unlocked) with its access; an item agents may not read asks for a passkey |
 | `rm [-r] KEY…` | Delete secrets, or folders with `-r`; works while locked |
 | `list [--json]` | Names and descriptions (works while locked) |
 | `unlock` · `wait` | Print an unlock link (24 h preselected) · block until unlocked |
@@ -77,6 +77,8 @@ Set up agentpass (https://github.com/traumventures/agentpass) for me and show me
 | `get KEY [--field F] [--totp]` | Value to stdout, for piping (refuses a terminal unless `--reveal`; `--totp` prints the current one-time code) |
 | `logins URL [--json]` · `get KEY --url URL` | Autofill: the logins of the unlocked vaults whose signed URL names the page's site (same host or a subdomain, https) · read a field of one only for that page; declined for another site or an unsigned URL. Werk Desktop fills its tabs this way, for agents without showing them the value |
 | `run -e KEY -e NAME=KEY -- cmd` | Run `cmd` with secrets as env vars |
+| `mandate CARD --site S [--max AMOUNT] [--uses N] [--valid 2h] [--purpose P]` · `mandates [--json]` · `revoke ID` | Payment mandate, confirmed with a passkey: while it holds (at most 7 days, `N` ≤ 20 payments, ends on lock), the card's fields fill into pages of site `S` and its subdomains without asking again; each card number read is one payment. `--max` is shown and checked by the agent and the browser's checkout, not by the daemon · list the ones that hold · withdraw one |
+| `audit [-n N] [--json]` | What agents did: reads, fills, mandates and their payments, moves, access changes, declined reads (`~/.config/agentpass/audit.jsonl`, metadata only, never a value) |
 | `lock [--all]` · `status` | Lock now · show state and time left |
 | `name [NEW] [--scope shared\|private] [--owner O]…` · `passkey add [--owner O]\|list\|remove` | Vault name and owners (scope and owners need a passkey in the browser) · a second security key or a co-owner's passkey (confirmed with an enrolled passkey) |
 | `verify [--accept [KEY…]]` | Check that keys, scope, owners and every item's type, URL, user name and access are signed with the vault key; `--accept` takes over what was changed by hand (passkey in the browser) |
@@ -99,6 +101,7 @@ Writing needs no unlock: values are sealed to the vault's public key. `generate`
 - `/` in a name makes folders: `production/DB_PASSWORD`, `testing/DB_PASSWORD`. `run -e production/DB_PASSWORD` exports `DB_PASSWORD`.
 
 - Each item has a type (`secret`, `login`, `card`, `note`, `totp`) and fields: `value` for a secret, `password` for a login, `number`/`cvc` for a card, … `set --field` and `get --field` reach any field; without it they use the item's main field. Name, URL, user name, labels and description are plain text on purpose (people and agents see what exists without unlocking); only field values are encrypted.
+- `agents = "fill"` lets agents have an item filled into the page of its own signed URL (`get --url`, Werk Desktop's autofill) but never read it; with a mandate the same goes for a card on the mandate's site.
 - `agents = "none"` (default for cards) keeps an item away from agents: `get --reveal` hands it out only after a person confirmed it with a passkey in the browser (valid five minutes). The access is sealed into every value (see Security), so editing the file does not open an item.
 - Keys and owners: register a second security key per person as a spare (`passkey add --owner leonard`, confirmed with a passkey already enrolled). A shared vault (`name --scope shared --owner leonard --owner philipp`) opens with any owner's keys; a private one has exactly one owner, so a co-owner's key is refused there. Passkeys of someone who is not an owner are refused; owners and scope are signed with the vault key (see Security).
 

@@ -2,6 +2,7 @@
 //!
 //! See the README for the security model.
 
+pub mod audit;
 pub mod backup;
 pub mod cli;
 pub mod crypto;

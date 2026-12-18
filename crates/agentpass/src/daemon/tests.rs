@@ -634,7 +634,7 @@ fn items_closed_to_agents_open_only_with_a_passkey_confirmation() {
         &d,
         &path,
         &prf,
-        ConfirmAction::OpenItem { key: "visa".into() },
+        ConfirmAction::OpenItem { key: "visa".into(), access: None },
     )
     .unwrap();
     unlock(&d, &path, &prf, 900).unwrap();
@@ -1110,4 +1110,223 @@ fn backup_names_a_missing_paper_key_and_skips_an_empty_vault() {
     // With only the empty vault, the backup is ok.
     let s = crate::backup::run_backup_with(&opts, vec![empty], &no_daemon);
     assert!(s.ok, "{s:?}");
+}
+
+fn get_at(d: &Daemon, path: &Path, key: &str, field: &str, url: &str) -> Result<Vec<u8>, Fail> {
+    d.handle(Request::Get {
+        vault_path: path.to_owned(),
+        key: key.into(),
+        field: Some(field.into()),
+        grant: None,
+        url: Some(url.into()),
+    })
+    .map(|(_, s)| s.unwrap().as_slice().to_vec())
+}
+
+#[test]
+fn fill_items_reach_only_their_site_and_narrowing_needs_no_passkey() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = daemon();
+    let prf = [42u8; 32];
+    let path = setup_vault(&d, dir.path(), &prf);
+    let mut v = Vault::load(&path).unwrap();
+    v.set_field("github", "password", b"pw").unwrap();
+    v.set_meta(
+        "github",
+        vault::ItemMeta {
+            kind: Some(vault::ItemType::Login),
+            url: Some("https://github.com".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    v.save().unwrap();
+    unlock(&d, &path, &prf, 900).unwrap();
+    assert_eq!(get_at(&d, &path, "github", "password", "https://github.com/login").unwrap(), b"pw");
+
+    let narrow = |access| {
+        d.handle(Request::Narrow {
+            vault_path: path.clone(),
+            key: "github".into(),
+            access,
+        })
+    };
+    narrow(vault::AgentAccess::Fill).unwrap();
+    assert_eq!(
+        Vault::load(&path).unwrap().file.secrets["github"].agents,
+        Some(vault::AgentAccess::Fill)
+    );
+    // Reading it is gone; filling it into its own site stays.
+    let read = d.handle(Request::Get {
+        vault_path: path.clone(),
+        key: "github".into(),
+        field: Some("password".into()),
+        grant: None,
+        url: None,
+    });
+    assert_eq!(read.unwrap_err().code, ErrorCode::Declined);
+    assert_eq!(get_at(&d, &path, "github", "password", "https://github.com/login").unwrap(), b"pw");
+    assert!(get_at(&d, &path, "github", "password", "https://evil.example/").is_err());
+    // Declaring it open again in the file does not widen it.
+    let mut v = Vault::load(&path).unwrap();
+    v.file.secrets.get_mut("github").unwrap().agents = Some(vault::AgentAccess::Use);
+    v.save().unwrap();
+    assert!(get(&d, &path, "github").is_err());
+    // Widening through the daemon is refused; it needs a passkey.
+    let mut v = Vault::load(&path).unwrap();
+    v.file.secrets.get_mut("github").unwrap().agents = Some(vault::AgentAccess::Fill);
+    v.save().unwrap();
+    assert_eq!(narrow(vault::AgentAccess::Use).unwrap_err().code, ErrorCode::Declined);
+    confirm(
+        &d,
+        &path,
+        &prf,
+        ConfirmAction::OpenItem {
+            key: "github".into(),
+            access: Some(vault::AgentAccess::Use),
+        },
+    )
+    .unwrap();
+    let read = d.handle(Request::Get {
+        vault_path: path.clone(),
+        key: "github".into(),
+        field: Some("password".into()),
+        grant: None,
+        url: None,
+    });
+    assert!(read.is_ok());
+    narrow(vault::AgentAccess::None).unwrap();
+    assert!(get_at(&d, &path, "github", "password", "https://github.com/login").is_err());
+}
+
+#[test]
+fn a_mandate_fills_the_card_on_its_site_for_its_payments_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = daemon();
+    let prf = [42u8; 32];
+    let path = setup_vault(&d, dir.path(), &prf);
+    let mut v = Vault::load(&path).unwrap();
+    v.set_meta(
+        "visa",
+        vault::ItemMeta {
+            kind: Some(vault::ItemType::Card),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    v.set_field("visa", "number", b"4111").unwrap();
+    v.set_field("visa", "cvc", b"123").unwrap();
+    v.set_secret("TOKEN", b"tok", None).unwrap();
+    v.save().unwrap();
+    unlock(&d, &path, &prf, 900).unwrap();
+    let checkout = "https://pay.shop.example/checkout";
+    assert_eq!(get_at(&d, &path, "visa", "number", checkout).unwrap_err().code, ErrorCode::Declined);
+
+    let mandate = |uses, site: &str| ConfirmAction::Mandate {
+        key: "visa".into(),
+        site: site.into(),
+        max_amount: Some("50 EUR".into()),
+        uses,
+        valid_secs: 3600,
+        purpose: Some("domain".into()),
+    };
+    // Only cards, real sites and bounded uses.
+    for bad in [
+        ConfirmAction::Mandate {
+            key: "TOKEN".into(),
+            site: "shop.example".into(),
+            max_amount: None,
+            uses: 1,
+            valid_secs: 60,
+            purpose: None,
+        },
+        mandate(0, "shop.example"),
+        mandate(MANDATE_MAX_USES + 1, "shop.example"),
+        mandate(1, "not a site"),
+    ] {
+        assert!(confirm(&d, &path, &prf, bad).is_err());
+    }
+    let id = confirm(&d, &path, &prf, mandate(1, "shop.example")).unwrap();
+    let (resp, _) = d.handle(Request::Mandates).unwrap();
+    let Response::Mandates { mandates } = resp else { panic!() };
+    assert_eq!(mandates.len(), 1);
+    assert_eq!(mandates[0].id, id);
+    assert_eq!(mandates[0].uses_left, 1);
+
+    // Another site gets nothing, a read without a page neither.
+    assert!(get_at(&d, &path, "visa", "number", "https://evil.example/").is_err());
+    assert!(get(&d, &path, "visa").is_err());
+    // One payment: number and cvc, the cvc again, then the number is spent.
+    assert_eq!(get_at(&d, &path, "visa", "number", checkout).unwrap(), b"4111");
+    assert_eq!(get_at(&d, &path, "visa", "cvc", checkout).unwrap(), b"123");
+    assert!(get_at(&d, &path, "visa", "number", checkout).is_err());
+    assert_eq!(get_at(&d, &path, "visa", "cvc", checkout).unwrap(), b"123");
+
+    // Revoking ends it at once; an unknown id is not found.
+    let id = confirm(&d, &path, &prf, mandate(3, "shop.example")).unwrap();
+    assert!(get_at(&d, &path, "visa", "number", checkout).is_ok());
+    d.handle(Request::Revoke { id: id.clone() }).unwrap();
+    assert!(get_at(&d, &path, "visa", "number", checkout).is_err());
+    assert_eq!(d.handle(Request::Revoke { id }).unwrap_err().code, ErrorCode::NotFound);
+
+    // Expiry and locking end mandates too.
+    confirm(&d, &path, &prf, mandate(3, "shop.example")).unwrap();
+    for g in d.lock_state().grants.values_mut() {
+        g.expires = Instant::now();
+    }
+    d.reap();
+    assert!(get_at(&d, &path, "visa", "number", checkout).is_err());
+    confirm(&d, &path, &prf, mandate(3, "shop.example")).unwrap();
+    d.lock_all("test");
+    assert!(get_at(&d, &path, "visa", "number", checkout).is_err());
+}
+
+#[test]
+fn moving_an_item_between_vaults_keeps_its_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = daemon();
+    let prf = [42u8; 32];
+    std::fs::create_dir(dir.path().join("a")).unwrap();
+    std::fs::create_dir(dir.path().join("b")).unwrap();
+    let a = setup_vault(&d, &dir.path().join("a"), &prf);
+    let b = setup_vault(&d, &dir.path().join("b"), &prf);
+    let mut v = Vault::load(&a).unwrap();
+    v.set_secret("TOKEN", b"tok", None).unwrap();
+    v.set_meta(
+        "visa",
+        vault::ItemMeta {
+            kind: Some(vault::ItemType::Card),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    v.set_field("visa", "number", b"4111").unwrap();
+    v.save().unwrap();
+    unlock(&d, &a, &prf, 900).unwrap();
+    let mv = |key: &str, to: &str, grant: Option<String>| {
+        d.handle(Request::Move {
+            from_vault: a.clone(),
+            from_key: key.into(),
+            to_vault: b.clone(),
+            to_key: to.into(),
+            grant,
+        })
+    };
+    assert_eq!(mv("TOKEN", "TOKEN", None).unwrap_err().code, ErrorCode::Locked);
+    unlock(&d, &b, &prf, 900).unwrap();
+    mv("TOKEN", "api/TOKEN", None).unwrap();
+    assert!(!Vault::load(&a).unwrap().file.secrets.contains_key("TOKEN"));
+    assert_eq!(get(&d, &b, "api/TOKEN").unwrap(), b"tok");
+
+    // A closed card needs a confirmed reveal and stays closed there.
+    assert_eq!(mv("visa", "visa", None).unwrap_err().code, ErrorCode::Declined);
+    let grant = confirm(&d, &a, &prf, ConfirmAction::Reveal { key: "visa".into() }).unwrap();
+    mv("visa", "visa", Some(grant)).unwrap();
+    assert!(get(&d, &b, "visa").is_err());
+    assert_eq!(
+        Vault::load(&b).unwrap().file.secrets["visa"].agent_access(),
+        vault::AgentAccess::None
+    );
+    let grant = confirm(&d, &b, &prf, ConfirmAction::Reveal { key: "visa".into() }).unwrap();
+    assert_eq!(get_granted(&d, &b, "visa", &grant).unwrap(), b"4111");
 }

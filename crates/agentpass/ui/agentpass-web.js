@@ -1,4 +1,4 @@
-import { evaluatePrf, registerPasskey } from './snippets/agentpass-web-c3245ecdde538005/js/webauthn.js';
+import { evaluatePrf, registerPasskey } from './snippets/agentpass-web-2be313a3561fee2e/js/webauthn.js';
 
 function __wbg_get_imports() {
     const import0 = {
@@ -118,7 +118,7 @@ function __wbg_get_imports() {
             wasm.__wbindgen_export4(arg0, arg1 * 4, 4);
             console.error(...(v0));
         },
-        __wbg_evaluatePrf_b570e8a4d22af0a8: function() { return handleError(function (arg0, arg1) {
+        __wbg_evaluatePrf_45c438a4c7f1e079: function() { return handleError(function (arg0, arg1) {
             let deferred0_0;
             let deferred0_1;
             try {
@@ -356,7 +356,7 @@ function __wbg_get_imports() {
         __wbg_queueMicrotask_a72f977e97f23c5f: function(arg0) {
             queueMicrotask(getObject(arg0));
         },
-        __wbg_registerPasskey_4e83bf1cee66c4ff: function() { return handleError(function (arg0, arg1) {
+        __wbg_registerPasskey_6894e36c4baee54f: function() { return handleError(function (arg0, arg1) {
             let deferred0_0;
             let deferred0_1;
             try {
