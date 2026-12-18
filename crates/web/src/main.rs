@@ -17,6 +17,17 @@ use agentpass_protocol::{
 use yew::prelude::*;
 
 use duration::DurationPicker;
+use webauthn::Authenticator;
+
+fn brand(sub: &str) -> Html {
+    html! {
+        <header class="brand">
+            <span class="mark">{ vault::icon("lock") }</span>
+            <b>{ "agentpass" }</b>
+            <span class="brand-sub">{ sub }</span>
+        </header>
+    }
+}
 
 #[derive(Clone, PartialEq)]
 enum Phase {
@@ -120,11 +131,7 @@ fn app() -> Html {
     let wide = matches!(&*phase, Phase::Ready(f) if matches!(**f, FlowInfo::Edit(_)));
     html! {
         <main class={classes!(wide.then_some("wide"))}>
-            <header class="brand">
-                <span class="dot" aria-hidden="true"></span>
-                <b>{ "agentpass" }</b>
-                <span>{ "· localhost" }</span>
-            </header>
+            { brand("localhost") }
             <section class="card">{ body }</section>
             <footer class="muted">
                 { "served by your local agentpass daemon · secrets never leave this machine" }
@@ -168,8 +175,24 @@ struct RegisterProps {
 #[function_component(Register)]
 fn register(props: &RegisterProps) -> Html {
     let label = use_state(|| props.info.suggested_label.clone());
+    let kind = use_state(|| Authenticator::SecurityKey);
     let busy = use_state(|| false);
     let error = use_state(|| None::<String>);
+
+    let choice = |value: Authenticator, icon: &str, title: &str, sub: &str| {
+        let selected = *kind == value;
+        let onchange = {
+            let kind = kind.clone();
+            Callback::from(move |_: Event| kind.set(value))
+        };
+        html! {
+            <label class={classes!("choice", selected.then_some("selected"))}>
+                <input type="radio" name="authenticator" checked={selected} {onchange} />
+                <span class="choice-icon">{ vault::icon(icon) }</span>
+                <span class="choice-text"><strong>{ title }</strong><span>{ sub }</span></span>
+            </label>
+        }
+    };
 
     let oninput = {
         let label = label.clone();
@@ -181,6 +204,7 @@ fn register(props: &RegisterProps) -> Html {
 
     let onsubmit = {
         let (label, busy, error) = (label.clone(), busy.clone(), error.clone());
+        let kind = *kind;
         let info = props.info.clone();
         let token = props.token.clone();
         let on_done = props.on_done.clone();
@@ -195,7 +219,7 @@ fn register(props: &RegisterProps) -> Html {
             let (info, token, on_done) = (info.clone(), token.clone(), on_done.clone());
             wasm_bindgen_futures::spawn_local(async move {
                 let result = async {
-                    let cred = webauthn::register(&info).await?;
+                    let cred = webauthn::register(&info, kind).await?;
                     api::complete(
                         &token,
                         &FlowCompletion::Registered {
@@ -216,19 +240,30 @@ fn register(props: &RegisterProps) -> Html {
         })
     };
 
-    let (title, intro, button) = if props.setup {
+    let security_key = *kind == Authenticator::SecurityKey;
+    let (title, intro) = if props.setup {
         (
             "Create your vault",
-            "Register a passkey to protect this vault. Only its PRF secret is used: \
+            "Choose what unlocks this vault. Only its PRF secret is used: \
              it decrypts the vault key, so nothing secret is stored unencrypted.",
-            "Create passkey",
         )
     } else {
         (
             "Add a passkey",
-            "Register another passkey (for example a backup security key) that can unlock this vault.",
-            "Add passkey",
+            "Register another security key or passkey that can unlock this vault, \
+             for example a backup key.",
         )
+    };
+    let button = match (props.setup, security_key) {
+        (true, true) => "Create vault with security key",
+        (true, false) => "Create vault with passkey",
+        (false, true) => "Add security key",
+        (false, false) => "Add passkey",
+    };
+    let waiting = if security_key {
+        "Touch your security key…"
+    } else {
+        "Waiting for passkey…"
     };
 
     html! {
@@ -236,17 +271,32 @@ fn register(props: &RegisterProps) -> Html {
             <h1>{ title }</h1>
             <p>{ intro }</p>
             <VaultCard vault={props.info.vault.clone()} />
+            <fieldset>
+                <legend>{ "Unlock with" }</legend>
+                <div class="choices" role="radiogroup">
+                    { choice(Authenticator::SecurityKey, "key", "Security key",
+                        "YubiKey or another FIDO2 key, over USB or NFC") }
+                    { choice(Authenticator::Passkey, "fingerprint", "Passkey",
+                        "iCloud Keychain, a password manager or your phone") }
+                </div>
+                if security_key {
+                    <small class="muted">
+                        { "If a password manager such as Proton Pass or 1Password opens its own window, \
+                           close it with ×: the browser then asks for your security key." }
+                    </small>
+                }
+            </fieldset>
             <label class="field">
-                <span>{ "Passkey label" }</span>
+                <span>{ "Label" }</span>
                 <input type="text" maxlength="64" value={(*label).clone()} {oninput} />
-                <small class="muted">{ "Helps you tell passkeys apart, e.g. “YubiKey 5C” or “1Password”." }</small>
+                <small class="muted">{ "Helps you tell them apart, e.g. “YubiKey 5C” or “iCloud”." }</small>
             </label>
             if let Some(e) = &*error { <p class="error" role="alert">{ e }</p> }
             <button type="submit" class="primary" disabled={*busy}>
-                { if *busy { "Waiting for passkey…" } else { button } }
+                { if *busy { waiting } else { button } }
             </button>
             <p class="hint muted">
-                { "Use a security key, your platform authenticator or a password manager that supports the WebAuthn PRF extension. You may be asked twice." }
+                { "It needs the WebAuthn PRF extension (current security keys, iCloud Keychain, 1Password, Bitwarden and others have it). You may be asked twice." }
             </p>
         </form>
     }
@@ -398,7 +448,7 @@ fn confirm(props: &ConfirmProps) -> Html {
             <button type="submit" class="primary" disabled={*busy}>
                 { if *busy { "Waiting for passkey…" } else { "Confirm with passkey" } }
             </button>
-            <button type="button" onclick={ondecline} disabled={*busy}>{ "Decline" }</button>
+            <button type="button" class="secondary" onclick={ondecline} disabled={*busy}>{ "Decline" }</button>
             <p class="hint muted">
                 { "Agents can start this request but cannot confirm it: only a passkey of this vault can. Decline if you did not expect it." }
             </p>
@@ -447,11 +497,7 @@ fn vault_root() -> Html {
     }
     html! {
         <main class="vault-main">
-            <header class="brand">
-                <span class="dot" aria-hidden="true"></span>
-                <b>{ "agentpass" }</b>
-                <span>{ "· vault" }</span>
-            </header>
+            { brand("vault") }
             <section class="card">
                 <vault::VaultPage token={(*token).clone()} popup={(*popup).clone()} />
             </section>

@@ -12,8 +12,8 @@ async function setupVault(page, ap, label = "Virtual key") {
   await expect(page.getByRole("heading", { name: "Create your vault" })).toBeVisible();
   // The token is removed from the address bar right away.
   expect(page.url()).not.toContain("#");
-  await page.getByLabel("Passkey label").fill(label);
-  await page.getByRole("button", { name: "Create passkey" }).click();
+  await page.getByLabel("Label").fill(label);
+  await page.getByRole("button", { name: "Create vault with security key" }).click();
   await expect(page.getByRole("heading", { name: "All set" })).toBeVisible();
   const res = await setup.done;
   expect(res.code, res.stderr).toBe(0);
@@ -154,6 +154,7 @@ test("longest unlock, backup passkey enrollment and removal", async ({ page }) =
     const backup = await virtualAuthenticator(page);
     await page.goto(await add.urlAt(1));
     await expect(page.getByRole("heading", { name: "Add a passkey" })).toBeVisible();
+    await page.getByText("Passkey", { exact: true }).click();
     await page.getByRole("button", { name: "Add passkey" }).click();
     await expect(page.getByRole("heading", { name: "All set" })).toBeVisible();
     r = await add.done;
@@ -192,7 +193,7 @@ test("passkeys without PRF are refused", async ({ page }) => {
     await virtualAuthenticator(page, { prf: false });
     const setup = ap.start(["setup", "--wait", "--timeout", "20s"]);
     await page.goto(await setup.url);
-    await page.getByRole("button", { name: "Create passkey" }).click();
+    await page.getByRole("button", { name: "Create vault with security key" }).click();
     await expect(page.getByRole("alert")).toContainText("does not support the PRF extension");
     setup.child.kill("SIGINT");
   } finally {
