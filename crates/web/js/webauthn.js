@@ -62,10 +62,16 @@ export async function evaluatePrf(json) {
   return JSON.stringify(await assertPrf(JSON.parse(json)));
 }
 
-// opts: RegisterInfo from the protocol crate.
-export async function registerPasskey(json) {
+// opts: RegisterInfo from the protocol crate. kind: "security-key" asks the
+// browser for a roaming authenticator (USB/NFC key) right away; "passkey"
+// leaves the choice to it (iCloud Keychain, password manager, phone).
+// Password-manager extensions such as Proton Pass replace
+// navigator.credentials.create and ignore both; closing their window hands
+// the request back to the browser, which then honours the hint.
+export async function registerPasskey(json, kind) {
   ensureSupport();
   const opts = JSON.parse(json);
+  const securityKey = kind === "security-key";
   const salt = fromB64url(opts.prf_salt);
   let cred;
   try {
@@ -86,7 +92,9 @@ export async function registerPasskey(json) {
         authenticatorSelection: {
           residentKey: "discouraged",
           userVerification: "required",
+          ...(securityKey ? { authenticatorAttachment: "cross-platform" } : {}),
         },
+        ...(securityKey ? { hints: ["security-key"] } : {}),
         excludeCredentials: opts.exclude_credentials.map((id) => ({
           type: "public-key",
           id: fromB64url(id),
