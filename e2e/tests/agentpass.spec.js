@@ -466,6 +466,10 @@ test("vault popup: items for the current site first, show and copy behind the pa
     await password.getByRole("button", { name: "Copy" }).click();
     await expect(page.getByText("Password copied.")).toBeVisible();
     expect(await page.evaluate(() => navigator.clipboard.readText())).toBe("hunter2-pass");
+
+    // The × button leaves the popup like Esc does (Werk Desktop hides its layer on about:blank).
+    await page.getByRole("button", { name: "Close" }).click();
+    await expect(page).toHaveURL("about:blank");
   } finally {
     await ap.cleanup();
   }
