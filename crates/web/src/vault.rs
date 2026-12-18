@@ -343,7 +343,7 @@ pub fn vault_page(props: &VaultPageProps) -> Html {
                 <>
                     <h1>{ "Vaults" }</h1>
                     if list.is_empty() {
-                        <p class="muted">{ "No vault yet. Create one with " }<code>{ "agentpass init" }</code>{ "." }</p>
+                        <p class="muted">{ "No vault yet. Create one with " }<code>{ "agentpass setup" }</code>{ "." }</p>
                     } else {
                         <p>{ "Choose a vault. You confirm with your passkey next." }</p>
                         <div class="vault-list">{ for rows }</div>
