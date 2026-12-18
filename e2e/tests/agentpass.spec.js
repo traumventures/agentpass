@@ -163,7 +163,9 @@ test("longest unlock, backup passkey enrollment and removal", async ({ page }) =
     expect(r.stdout).toContain("Backup");
 
     // Only the backup authenticator is present now; it unlocks the vault.
-    await ap.run(["lock"]);
+    // `--all` drops the held identity too, which would otherwise reopen the
+    // vault without a passkey.
+    await ap.run(["lock", "--all"]);
     await unlockVia(page, ap, []);
     r = await ap.run(["get", "API_KEY"]);
     expect(r.stdout).toBe("k-123");
