@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 
+use crate::identity::{Identity, KeyKind};
 use crate::ipc::{
     Client, ConfirmAction, DaemonError, ErrorCode, FlowState, Request, Response, VaultStatus,
 };
@@ -391,6 +392,18 @@ enum Command {
     /// passkey, so a lost passkey does not lock you out.
     #[command(subcommand)]
     Recovery(RecoveryCommand),
+    /// Your identity: one key for every vault that lists you as a member.
+    /// The first `agentpass unlock` with your passkey creates it. Without a
+    /// subcommand, shows it and its public recipient (age1…) to give to
+    /// whoever adds you to a vault.
+    Identity {
+        #[command(subcommand)]
+        command: Option<IdentityCommand>,
+    },
+    /// Manage members: people whose identity opens the vault, added with
+    /// their public recipient alone, without enrolling their passkey here.
+    #[command(subcommand)]
+    Member(MemberCommand),
     /// Emergency export of every item into a password-protected KeePass
     /// file (KDBX 4). Asks for a new password; for a person at a terminal.
     Export {
@@ -527,6 +540,38 @@ enum PasskeyCommand {
     /// Rotates the vault key so the removed passkey cannot unlock it again.
     #[command(alias = "rm")]
     Remove { passkey: String },
+}
+
+#[derive(Subcommand)]
+enum IdentityCommand {
+    /// Add a paper key to your identity: shown once on the terminal, it
+    /// opens your identity (and every vault you are a member of) without a
+    /// passkey. Needs your identity unlocked (a passkey unlock first).
+    Paper {
+        #[arg(long)]
+        label: Option<String>,
+        /// Type in a paper key you already wrote down instead of a new one.
+        #[arg(long)]
+        existing: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum MemberCommand {
+    /// List the vault's members.
+    #[command(alias = "ls")]
+    List,
+    /// Add a member, confirmed with a passkey. Without RECIPIENT, adds your
+    /// own identity when NAME is its name.
+    Add {
+        name: String,
+        /// The member's identity (age1…), from `agentpass identity`.
+        recipient: Option<String>,
+    },
+    /// Remove a member by name or recipient, confirmed with a passkey.
+    /// Rotates the vault key so their identity cannot unlock it again.
+    #[command(alias = "rm")]
+    Remove { member: String },
 }
 
 #[derive(Subcommand)]
@@ -903,6 +948,8 @@ fn run(cli: Cli) -> Result<i32> {
                     );
             Ok(EXIT_OK)
         }
+        Command::Identity { command } => identity_command(command),
+        Command::Member(cmd) => member_command(vault_arg, cmd),
         Command::Recovery(RecoveryCommand::Add {
             label,
             all,
@@ -1635,12 +1682,16 @@ fn run(cli: Cli) -> Result<i32> {
                     return Ok(EXIT_OK);
                 }
             }
-            let Response::FlowStarted { url, flow_id } = client.request(&Request::Unlock {
+            let (url, flow_id) = match client.request(&Request::Unlock {
                 vault_path: v.path.clone(),
                 suggest_secs: None,
-            })?
-            else {
-                bail!("unexpected daemon response");
+            })? {
+                Response::FlowStarted { url, flow_id } => (url, flow_id),
+                Response::Ok => {
+                    eprintln!("Unlocked vault {} with your identity.", v.name());
+                    return Ok(EXIT_OK);
+                }
+                _ => bail!("unexpected daemon response"),
             };
             eprintln!(
                 "Ask the user to open this link and unlock vault \"{}\" with their passkey:",
@@ -2286,13 +2337,6 @@ fn paper_key_label(v: &Vault, base: &str) -> String {
 /// `existing` one the person types in. Only from a terminal, so an agent
 /// cannot slip in a key of its own for a person to confirm.
 fn add_paper_key(vaults: &[Vault], label: Option<String>, existing: bool) -> Result<i32> {
-    use age::secrecy::ExposeSecret;
-    if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
-        return Err(exit(
-            EXIT_USAGE,
-            "a paper key is shown once on the terminal; run this yourself, not from a script or an agent",
-        ));
-    }
     let client = Client::connect_or_spawn()?;
     let names = vaults
         .iter()
@@ -2304,51 +2348,13 @@ fn add_paper_key(vaults: &[Vault], label: Option<String>, existing: bool) -> Res
         (None, [v]) if !existing => format!("paper key {}", v.file.recovery.len() + 1),
         _ => "shared paper key".to_owned(),
     };
-    let recipient = if existing {
-        let typed = zeroize::Zeroizing::new(
-            dialoguer::Password::new()
-                .with_prompt(format!("Paper key for {names}"))
-                .interact()?,
-        );
-        let identity = typed
-            .trim()
-            .parse::<age::x25519::Identity>()
-            .map_err(|_| exit(EXIT_USAGE, "not a paper key (AGE-SECRET-KEY-1…)"))?;
-        identity.to_public().to_string()
+    let opens = if vaults.len() == 1 {
+        format!("vault {names}")
     } else {
-        let identity = age::x25519::Identity::generate();
-        let recipient = identity.to_public().to_string();
-        {
-            // Straight to the terminal: stdout and stderr may be captured.
-            let mut tty = std::fs::OpenOptions::new()
-                .write(true)
-                .open("/dev/tty")
-                .context("opening the terminal")?;
-            writeln!(
-                tty,
-                "\nPaper key \"{base}\" for {} {names}:\n\n    {}\n\n\
-                 Write it down or print it and keep it offline. On its own it unlocks {}:\n    \
-                 agentpass unlock --paper-key\n\
-                 It is stored nowhere and shown only now; clear the terminal afterwards.\n",
-                if vaults.len() == 1 { "vault" } else { "vaults" },
-                identity.to_string().expose_secret(),
-                if vaults.len() == 1 {
-                    "the vault"
-                } else {
-                    "each of them"
-                },
-            )?;
-        }
-        drop(identity);
-        let confirmed = dialoguer::Confirm::new()
-            .with_prompt("Written down?")
-            .default(false)
-            .interact()?;
-        if !confirmed {
-            eprintln!("Nothing stored; that paper key is discarded.");
-            return Ok(EXIT_ERROR);
-        }
-        recipient
+        format!("vaults {names}")
+    };
+    let Some(recipient) = paper_key_recipient(&base, &opens, existing)? else {
+        return Ok(EXIT_ERROR);
     };
     let mut failed = 0;
     for v in vaults {
@@ -2386,6 +2392,188 @@ fn add_paper_key(vaults: &[Vault], label: Option<String>, existing: bool) -> Res
     }
     eprintln!("Try it once: `agentpass lock && agentpass unlock --paper-key`.");
     Ok(EXIT_OK)
+}
+
+/// The public half of a paper key for `opens` (what it unlocks, for the
+/// text): a new one shown once on the terminal, or an `existing` one the
+/// person types in. `None` if they did not write the new one down. Only
+/// from a terminal, so an agent cannot slip in a key of its own.
+fn paper_key_recipient(label: &str, opens: &str, existing: bool) -> Result<Option<String>> {
+    use age::secrecy::ExposeSecret;
+    if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
+        return Err(exit(
+            EXIT_USAGE,
+            "a paper key is shown once on the terminal; run this yourself, not from a script or an agent",
+        ));
+    }
+    if existing {
+        let typed = zeroize::Zeroizing::new(
+            dialoguer::Password::new()
+                .with_prompt(format!("Paper key for {opens}"))
+                .interact()?,
+        );
+        let identity = typed
+            .trim()
+            .parse::<age::x25519::Identity>()
+            .map_err(|_| exit(EXIT_USAGE, "not a paper key (AGE-SECRET-KEY-1…)"))?;
+        return Ok(Some(identity.to_public().to_string()));
+    }
+    let identity = age::x25519::Identity::generate();
+    let recipient = identity.to_public().to_string();
+    {
+        // Straight to the terminal: stdout and stderr may be captured.
+        let mut tty = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/tty")
+            .context("opening the terminal")?;
+        writeln!(
+            tty,
+            "\nPaper key \"{label}\" for {opens}:\n\n    {}\n\n\
+             Write it down or print it and keep it offline. On its own it unlocks {opens}:\n    \
+             agentpass unlock --paper-key\n\
+             It is stored nowhere and shown only now; clear the terminal afterwards.\n",
+            identity.to_string().expose_secret(),
+        )?;
+    }
+    drop(identity);
+    let confirmed = dialoguer::Confirm::new()
+        .with_prompt("Written down?")
+        .default(false)
+        .interact()?;
+    if !confirmed {
+        eprintln!("Nothing stored; that paper key is discarded.");
+        return Ok(None);
+    }
+    Ok(Some(recipient))
+}
+
+fn load_identity() -> Result<Option<Identity>> {
+    match crate::source::default_dir() {
+        Some(dir) => Identity::load_from(&dir),
+        None => Ok(None),
+    }
+}
+
+fn identity_command(cmd: Option<IdentityCommand>) -> Result<i32> {
+    match cmd {
+        None => {
+            let Some(id) = load_identity()? else {
+                eprintln!(
+                    "You have no identity yet. The next `agentpass unlock` with your passkey creates one \
+                     and adds it as a member of the vaults you open."
+                );
+                return Ok(EXIT_OK);
+            };
+            println!("name\t{}", id.file.name);
+            println!("recipient\t{}", id.file.recipient);
+            println!("file\t{}", id.path.display());
+            for k in &id.file.keys {
+                let kind = match k.kind {
+                    KeyKind::Passkey => "passkey",
+                    KeyKind::Paper => "paper key",
+                };
+                match &k.created {
+                    Some(c) => println!("{kind}\t{}\tadded {c}", k.label),
+                    None => println!("{kind}\t{}", k.label),
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        Some(IdentityCommand::Paper { label, existing }) => {
+            let Some(id) = load_identity()? else {
+                return Err(exit(
+                    EXIT_NOT_FOUND,
+                    "you have no identity yet; unlock a vault with your passkey first",
+                ));
+            };
+            let label = label.unwrap_or_else(|| {
+                let n = id
+                    .file
+                    .keys
+                    .iter()
+                    .filter(|k| k.kind == KeyKind::Paper)
+                    .count();
+                format!("paper key {}", n + 1)
+            });
+            let opens = format!("your identity {}", id.file.name);
+            let Some(recipient) = paper_key_recipient(&label, &opens, existing)? else {
+                return Ok(EXIT_ERROR);
+            };
+            let client = Client::connect_or_spawn()?;
+            client.request(&Request::IdentityAddKey {
+                label: label.clone(),
+                recipient,
+            })?;
+            eprintln!(
+                "Added paper key \"{label}\" to your identity. With it, `agentpass unlock --paper-key` \
+                 opens every vault you are a member of."
+            );
+            Ok(EXIT_OK)
+        }
+    }
+}
+
+fn member_command(vault_arg: Option<&Path>, cmd: MemberCommand) -> Result<i32> {
+    let v = locate(vault_arg)?;
+    match cmd {
+        MemberCommand::List => {
+            for m in &v.file.members {
+                match &m.added {
+                    Some(a) => println!("{}\t{}\tadded {a}", m.name, m.recipient),
+                    None => println!("{}\t{}", m.name, m.recipient),
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        MemberCommand::Add { name, recipient } => {
+            let recipient = match recipient {
+                Some(r) => r,
+                None => load_identity()?
+                    .filter(|id| id.file.name == name)
+                    .map(|id| id.file.recipient)
+                    .ok_or_else(|| {
+                        exit(
+                            EXIT_USAGE,
+                            format!(
+                                "give {name}'s identity (age1…, from `agentpass identity` on their machine)"
+                            ),
+                        )
+                    })?,
+            };
+            v.check_member(&name, &recipient)
+                .map_err(|e| exit(EXIT_USAGE, format!("{e:#}")))?;
+            let client = Client::connect_or_spawn()?;
+            confirm_in_browser(
+                &client,
+                &v,
+                ConfirmAction::AddMember {
+                    name: name.clone(),
+                    recipient,
+                },
+                "confirm adding the member",
+            )?;
+            eprintln!(
+                "Added {name} as a member of vault {}. They open it with their identity, no passkey enrolled here.",
+                v.name()
+            );
+            Ok(EXIT_OK)
+        }
+        MemberCommand::Remove { member } => {
+            let client = Client::connect_or_spawn()?;
+            confirm_in_browser(
+                &client,
+                &v,
+                ConfirmAction::RemoveMember {
+                    member: member.clone(),
+                },
+                "confirm removing the member",
+            )?;
+            eprintln!(
+                "Removed member {member:?} and rotated the vault key. Older copies of the vault file (backups, git history) still open with their identity."
+            );
+            Ok(EXIT_OK)
+        }
+    }
 }
 
 /// `agentpass unlock --paper-key`: unlocks for 24 hours without a passkey.

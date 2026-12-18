@@ -145,6 +145,12 @@ pub enum Request {
     Lock {
         vault_path: Option<PathBuf>,
     },
+    /// Add a paper key (its age recipient) to the person's identity. Needs
+    /// the identity open: a passkey of it unlocked a vault in this session.
+    IdentityAddKey {
+        label: String,
+        recipient: String,
+    },
     Shutdown,
 }
 
@@ -190,6 +196,10 @@ pub enum ConfirmAction {
         passkey: Option<String>,
         recovery: Option<String>,
     },
+    /// Let a person's identity (`age1…`) open the vault, as `name`.
+    AddMember { name: String, recipient: String },
+    /// Remove a member (by name or recipient) and rotate the key.
+    RemoveMember { member: String },
     /// Register another passkey (then [`Request::Enroll`] with the grant),
     /// for `owner` (one of the vault's owners) if given.
     Enroll {

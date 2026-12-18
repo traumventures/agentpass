@@ -1366,3 +1366,169 @@ fn moving_an_item_between_vaults_keeps_its_access() {
     let grant = confirm(&d, &b, &prf, ConfirmAction::Reveal { key: "visa".into() }).unwrap();
     assert_eq!(get_granted(&d, &b, "visa", &grant).unwrap(), b"4111");
 }
+
+fn put(path: &Path, key: &str, value: &[u8]) {
+    let mut v = Vault::load(path).unwrap();
+    v.set_secret(key, value, None).unwrap();
+    v.save().unwrap();
+}
+
+fn is_member(path: &Path, recipient: &str) -> bool {
+    Vault::load(path).unwrap().member(recipient).is_some()
+}
+
+#[test]
+fn a_passkey_unlock_creates_the_identity_which_then_opens_every_member_vault() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    let mut d = daemon();
+    d.known = Some(config.clone());
+    let (prf_a, prf_b) = ([1u8; 32], [2u8; 32]);
+    std::fs::create_dir_all(dir.path().join("a")).unwrap();
+    std::fs::create_dir_all(dir.path().join("b")).unwrap();
+    let a = setup_vault(&d, &dir.path().join("a"), &prf_a);
+    let b = setup_vault(&d, &dir.path().join("b"), &prf_b);
+    put(&a, "A", b"alpha");
+    put(&b, "B", b"beta");
+
+    // The first passkey unlock creates the identity and adds it to the vault.
+    assert!(Identity::load_from(&config).unwrap().is_none());
+    unlock(&d, &a, &prf_a, 900).unwrap();
+    let id = Identity::load_from(&config).unwrap().unwrap();
+    assert_eq!(id.file.keys.len(), 1);
+    assert!(is_member(&a, &id.file.recipient));
+    assert!(!is_member(&b, &id.file.recipient));
+
+    // Another passkey (another PRF salt) is learned while the identity is open.
+    unlock(&d, &b, &prf_b, 900).unwrap();
+    let id = Identity::load_from(&config).unwrap().unwrap();
+    assert_eq!(id.file.keys.len(), 2);
+    assert!(is_member(&b, &id.file.recipient));
+
+    // Locking forgets the identity too.
+    d.handle(Request::Lock { vault_path: None }).unwrap();
+    assert!(d.lock_state().identity.is_none());
+    let (resp, _) = d
+        .handle(Request::Unlock {
+            vault_path: b.clone(),
+            suggest_secs: None,
+        })
+        .unwrap();
+    assert!(matches!(resp, Response::FlowStarted { .. }));
+
+    // One passkey unlock now opens both vaults.
+    let message = unlock(&d, &a, &prf_a, 900).unwrap();
+    assert!(message.contains("one more vault"), "{message}");
+    assert_eq!(get(&d, &b, "B").unwrap(), b"beta");
+
+    // With the identity held, unlocking a member vault needs no passkey.
+    d.handle(Request::Lock {
+        vault_path: Some(b.clone()),
+    })
+    .unwrap();
+    let (resp, _) = d
+        .handle(Request::Unlock {
+            vault_path: b.clone(),
+            suggest_secs: None,
+        })
+        .unwrap();
+    assert!(matches!(resp, Response::Ok));
+    assert_eq!(get(&d, &b, "B").unwrap(), b"beta");
+
+    // The vaults stay readable for every key they had before.
+    unlock(&daemon(), &b, &prf_b, 900).unwrap();
+}
+
+#[test]
+fn a_paper_key_of_the_identity_opens_the_member_vaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    let mut d = daemon();
+    d.known = Some(config.clone());
+    let prf = [5u8; 32];
+    let path = setup_vault(&d, dir.path(), &prf);
+    put(&path, "TOKEN", b"s3cr3t");
+
+    let paper = age::x25519::Identity::generate();
+    let add = Request::IdentityAddKey {
+        label: "Safe".into(),
+        recipient: paper.to_public().to_string(),
+    };
+    assert_eq!(
+        d.handle(add.clone()).unwrap_err().code,
+        ErrorCode::Locked,
+        "the identity must be open"
+    );
+    unlock(&d, &path, &prf, 900).unwrap();
+    d.handle(add).unwrap();
+    let id = Identity::load_from(&config).unwrap().unwrap();
+    assert!(id.has_key(&paper.to_public().to_string()));
+    assert!(Vault::load(&path).unwrap().file.recovery.is_empty());
+
+    let mut d2 = daemon();
+    d2.known = Some(config);
+    assert_eq!(
+        unlock_paper(&d2, &path, &age::x25519::Identity::generate())
+            .unwrap_err()
+            .code,
+        ErrorCode::Invalid
+    );
+    unlock_paper(&d2, &path, &paper).unwrap();
+    assert_eq!(get(&d2, &path, "TOKEN").unwrap(), b"s3cr3t");
+}
+
+#[test]
+fn members_are_added_by_recipient_and_removing_one_rotates_the_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = daemon();
+    let prf = [9u8; 32];
+    let path = setup_vault(&d, dir.path(), &prf);
+    put(&path, "TOKEN", b"s3cr3t");
+    unlock(&d, &path, &prf, 900).unwrap();
+
+    let philipp = PrivateKey::generate().unwrap();
+    let philipp_id = crypto::person_identity(&philipp).unwrap();
+    let recipient = philipp_id.to_public().to_string();
+    let bad = d
+        .handle(Request::Confirm {
+            vault_path: path.clone(),
+            action: ConfirmAction::AddMember {
+                name: "philipp".into(),
+                recipient: "age1nope".into(),
+            },
+        })
+        .unwrap_err();
+    assert_eq!(bad.code, ErrorCode::Invalid);
+
+    confirm(
+        &d,
+        &path,
+        &prf,
+        ConfirmAction::AddMember {
+            name: "philipp".into(),
+            recipient: recipient.clone(),
+        },
+    )
+    .unwrap();
+    let v = Vault::load(&path).unwrap();
+    assert_eq!(v.file.members[0].name, "philipp");
+    let key = v.unlock_with_identity(&philipp_id).unwrap();
+    let opened = v.open_field(&key, "TOKEN", "value").unwrap();
+    assert_eq!(opened.value.as_slice(), b"s3cr3t");
+    assert!(verify(&d, &path).0, "the member is signed into the vault");
+
+    confirm(
+        &d,
+        &path,
+        &prf,
+        ConfirmAction::RemoveMember {
+            member: "philipp".into(),
+        },
+    )
+    .unwrap();
+    let v = Vault::load(&path).unwrap();
+    assert!(v.file.members.is_empty());
+    assert!(v.unlock_with_identity(&philipp_id).is_err());
+    assert_eq!(get(&d, &path, "TOKEN").unwrap(), b"s3cr3t");
+    unlock(&daemon(), &path, &prf, 900).unwrap();
+}
