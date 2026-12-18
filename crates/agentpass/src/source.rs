@@ -182,10 +182,11 @@ impl Registry {
         self.add(path, None).map(|_| ())
     }
 
+    /// Names a new source after its directory (`kajo`, or `ai-buchhaltung/
+    /// lieferanten` for a second vault there): what agents see in their
+    /// working directory, and unique where vault names repeat across copies.
     fn push_derived(&mut self, path: PathBuf) {
-        let base = Vault::load(&path)
-            .map(|v| v.name())
-            .unwrap_or_else(|_| vault::default_name(&path));
+        let base = vault::default_name(&path);
         let base = slug(&base);
         let mut name = base.clone();
         let mut n = 2;
