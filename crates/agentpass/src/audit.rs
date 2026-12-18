@@ -106,7 +106,10 @@ mod tests {
         assert_eq!(last.len(), 2);
         assert_eq!(last[1].key.as_deref(), Some("k2"));
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(path(dir.path())).unwrap().permissions().mode();
+        let mode = std::fs::metadata(path(dir.path()))
+            .unwrap()
+            .permissions()
+            .mode();
         assert_eq!(mode & 0o077, 0);
     }
 }

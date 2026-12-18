@@ -946,8 +946,8 @@ impl Vault {
             let seals: Vec<Seal> = opened.iter().map(|(_, _, s)| s.clone()).collect();
             let check = item_check(old, &vault_id, item, &seals);
             let declared = item.agent_access();
-            let keep = check != MetaCheck::Invalid
-                && seals.iter().all(|s| *s == Seal::Sealed(declared));
+            let keep =
+                check != MetaCheck::Invalid && seals.iter().all(|s| *s == Seal::Sealed(declared));
             let access = if keep { declared } else { AgentAccess::None };
             if item.id.is_empty() {
                 item.id = new_item_id();

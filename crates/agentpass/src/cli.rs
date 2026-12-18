@@ -1378,10 +1378,7 @@ fn run(cli: Cli) -> Result<i32> {
                 to_key
             };
             if src.key.ends_with('/') {
-                return Err(exit(
-                    EXIT_USAGE,
-                    "between vaults, move one item at a time",
-                ));
+                return Err(exit(EXIT_USAGE, "between vaults, move one item at a time"));
             }
             let client = Client::existing().ok_or_else(|| locked(&src.vault))?;
             let request = |grant: Option<String>| Request::Move {
@@ -1414,7 +1411,9 @@ fn run(cli: Cli) -> Result<i32> {
                 "Moved {}:{} -> {}:{to_key}",
                 src.source,
                 src.key,
-                registry.by_path(&dest.path).map_or_else(|| dest.name(), |s| s.name.clone())
+                registry
+                    .by_path(&dest.path)
+                    .map_or_else(|| dest.name(), |s| s.name.clone())
             );
             Ok(EXIT_OK)
         }
@@ -1832,8 +1831,8 @@ fn run(cli: Cli) -> Result<i32> {
             Ok(EXIT_OK)
         }
         Command::Audit { n, json } => {
-            let dir = source::default_dir()
-                .ok_or_else(|| exit(EXIT_USAGE, "no config directory"))?;
+            let dir =
+                source::default_dir().ok_or_else(|| exit(EXIT_USAGE, "no config directory"))?;
             let events = crate::audit::tail(&dir, n)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&events)?);

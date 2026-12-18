@@ -708,7 +708,11 @@ impl Daemon {
                 event.key = Some(item.clone());
                 event.detail = Some(access.as_str().to_owned());
                 self.audit(&event);
-                log!("agents may {} {item} in vault {}", access.as_str(), v.name());
+                log!(
+                    "agents may {} {item} in vault {}",
+                    access.as_str(),
+                    v.name()
+                );
                 Ok((Response::Ok, None))
             }
             Request::Move {
@@ -729,9 +733,11 @@ impl Daemon {
                     (from.id().to_owned(), from.path.clone(), to.path.clone());
                 drop((from, to));
                 self.reap();
-                let granted = self.take_grant(grant.as_deref(), &from_id, |a| {
-                    matches!(a, ConfirmAction::Reveal { key } if *key == from_key)
-                })?;
+                let granted = self.take_grant(
+                    grant.as_deref(),
+                    &from_id,
+                    |a| matches!(a, ConfirmAction::Reveal { key } if *key == from_key),
+                )?;
                 let st = self.lock_state();
                 // One lock per directory, always in the same order.
                 let mut dirs = vec![from_path.clone(), to_path.clone()];
@@ -743,7 +749,11 @@ impl Daemon {
                     .collect::<Result<Vec<_>>>()?;
                 let mut src = load_vault(&from_path)?;
                 let mut dest = load_vault(&to_path)?;
-                let src_key = &st.unlocked.get(src.id()).ok_or_else(|| locked_fail(&src))?.key;
+                let src_key = &st
+                    .unlocked
+                    .get(src.id())
+                    .ok_or_else(|| locked_fail(&src))?
+                    .key;
                 let dest_key = &st
                     .unlocked
                     .get(dest.id())
@@ -1734,12 +1744,12 @@ fn check_action(v: &Vault, action: &ConfirmAction) -> Result<(), Fail> {
                 )));
             }
             if crate::site::origin(site).is_none() || site.chars().any(char::is_control) {
-                return Err(Fail::invalid(format!("{site:?} is not a site (shop.example)")));
+                return Err(Fail::invalid(format!(
+                    "{site:?} is not a site (shop.example)"
+                )));
             }
             if !(1..=MANDATE_MAX_USES).contains(uses) {
-                return Err(Fail::invalid(format!(
-                    "uses: 1 to {MANDATE_MAX_USES}"
-                )));
+                return Err(Fail::invalid(format!("uses: 1 to {MANDATE_MAX_USES}")));
             }
             if *valid_secs == 0 {
                 return Err(Fail::invalid("a mandate needs a validity"));
