@@ -84,8 +84,12 @@ impl Sandbox {
             .env("AGENTPASS_PORT", self.port.to_string())
             .env("AGENTPASS_FILE", self.vault())
             // The daemon notes every vault it opens in the config dir; the
-            // real `known-vaults` would collect dead temp paths.
-            .env("XDG_CONFIG_HOME", self.dir.path().join("config"))
+            // real sources list would collect dead temp paths, and parallel
+            // tests would see each other's vaults (macOS ignores XDG).
+            .env(
+                "AGENTPASS_CONFIG_DIR",
+                self.dir.path().join("config/agentpass"),
+            )
             .env_remove("XDG_SESSION_ID");
         c
     }

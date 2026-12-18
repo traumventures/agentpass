@@ -28,7 +28,7 @@ export async function sandbox() {
     AGENTPASS_PORT: String(port),
     AGENTPASS_FILE: join(dir, "secrets.agentpass.toml"),
     NO_COLOR: "1",
-    XDG_CONFIG_HOME: join(dir, "config"),
+    AGENTPASS_CONFIG_DIR: join(dir, "config", "agentpass"),
   };
   delete env.XDG_SESSION_ID;
 

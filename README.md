@@ -173,7 +173,7 @@ Version 1 files still load; the first unlock rewrites them as version 2 (values 
 - **Save offer:** `/vault?popup&save&site=<url>&user=<name>` opens the popup on a new login for that site (its origin as URL, the user name, a free item name); the person types the password there, so it goes from agentpass's page into the vault and never through the browser that offered it. Werk Desktop offers it after a sign-in on a site without a saved login for that user. A name an item already has is refused instead of changing that item. Is that user's login for the site saved already, the popup shows it instead.
 - **Everything lost (laptop, server, agentpass)?** A paper key and the backup repository are enough: [docs/emergency.md](docs/emergency.md).
 - **Lost passkey?** Unlock with a paper key (`agentpass unlock --paper-key`) or a backup passkey; without either, values can't be recovered. Add both: `agentpass passkey add`, `agentpass recovery add`.
-- **Env vars:** `AGENTPASS_FILE`, `AGENTPASS_PORT` (default 47117; when another user's daemon holds it, 47200 + uid % 700, else a random port), `AGENTPASS_RUNTIME_DIR`, `AGENTPASS_IDLE_EXIT_SECS`.
+- **Env vars:** `AGENTPASS_FILE`, `AGENTPASS_PORT` (default 47117; when another user's daemon holds it, 47200 + uid % 700, else a random port), `AGENTPASS_RUNTIME_DIR`, `AGENTPASS_CONFIG_DIR` (sources list, default `~/.config/agentpass`), `AGENTPASS_IDLE_EXIT_SECS`.
 
 ## Development
 

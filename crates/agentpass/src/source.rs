@@ -77,8 +77,13 @@ pub struct Registry {
     sources: Vec<Source>,
 }
 
-/// `~/.config/agentpass`.
+/// `$AGENTPASS_CONFIG_DIR`, else `~/.config/agentpass` (macOS:
+/// `~/Library/Application Support/agentpass`, which ignores
+/// `XDG_CONFIG_HOME`, so isolating a test needs the explicit variable).
 pub fn default_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("AGENTPASS_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
     dirs::config_dir().map(|d| d.join("agentpass"))
 }
 
