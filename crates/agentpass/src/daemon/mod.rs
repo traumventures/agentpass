@@ -22,6 +22,7 @@ use zeroize::Zeroizing;
 
 use crate::audit;
 use crate::crypto::{self, PrivateKey, KEY_LEN, PRF_LEN};
+use crate::identity::{self, Identity, IdentityKey, KeyKind};
 use crate::ipc::{self, ConfirmAction, ErrorCode, FlowState, Request, Response, VaultStatus};
 use crate::secmem::{self, SecureBuf};
 use crate::vault::{self, AgentAccess, PasskeyEntry, RecoveryEntry, Vault, VaultFile};
@@ -57,6 +58,29 @@ struct Unlocked {
     path: PathBuf,
     name: String,
     unlocked_at: SystemTime,
+    expires: Instant,
+}
+
+impl Unlocked {
+    fn new(v: &Vault, key: PrivateKey, expires: Instant) -> Self {
+        Self {
+            public: key.public_key(),
+            key,
+            path: v.path.clone(),
+            name: v.name(),
+            unlocked_at: SystemTime::now(),
+            expires,
+        }
+    }
+}
+
+/// The person's identity ([`crate::identity`]) while a passkey or paper key
+/// of theirs has opened it: it opens every vault that lists it as a member,
+/// until it expires like a vault.
+struct HeldIdentity {
+    key: PrivateKey,
+    name: String,
+    recipient: String,
     expires: Instant,
 }
 
@@ -136,6 +160,7 @@ struct State {
     results: HashMap<String, (FlowState, Instant)>,
     /// Confirmed reads and enrolls by flow id.
     grants: HashMap<String, Grant>,
+    identity: Option<HeldIdentity>,
 }
 
 pub struct Daemon {
@@ -230,6 +255,9 @@ impl Daemon {
         let n = st.unlocked.len();
         st.unlocked.clear();
         st.grants.clear();
+        if let Some(id) = st.identity.take() {
+            log!("locked identity {}: {reason}", id.name);
+        }
         st.flows
             .retain(|_, f| !matches!(f.kind, FlowKind::Enroll { .. } | FlowKind::Edit { .. }));
         if n > 0 {
@@ -249,6 +277,10 @@ impl Daemon {
             }
             keep
         });
+        if st.identity.as_ref().is_some_and(|i| i.expires <= now) {
+            st.identity = None;
+            log!("auto-locked your identity (time is up)");
+        }
         let expired: Vec<String> = st
             .flows
             .iter()
@@ -423,6 +455,10 @@ impl Daemon {
             // (older CLIs still send one) is ignored.
             Request::Unlock { vault_path, .. } => {
                 let v = load_vault(&vault_path)?;
+                if let Some(message) = self.unlock_as_member(&v) {
+                    log!("{message}");
+                    return Ok((Response::Ok, None));
+                }
                 if v.file.passkeys.is_empty() {
                     return Err(Fail::invalid("this vault has no passkeys"));
                 }
@@ -949,9 +985,37 @@ impl Daemon {
                 let mut st = self.lock_state();
                 let _guard = vault::lock_for_update(&path)?;
                 let mut v = load_vault(&path)?;
-                let key = v
-                    .unlock_with_identity(&identity)
-                    .map_err(|_| Fail::invalid("this paper key does not unlock the vault"))?;
+                let duration = Duration::from_secs(duration_secs);
+                let key = match v.unlock_with_identity(&identity) {
+                    Ok(key) => key,
+                    Err(_) => {
+                        // A paper key of the person's identity opens every
+                        // vault the identity is a member of.
+                        let expires = Instant::now() + duration;
+                        let label = "paper key";
+                        settle_identity(
+                            &mut st,
+                            self.known.as_deref(),
+                            &identity,
+                            KeyKind::Paper,
+                            label,
+                            None,
+                            None,
+                            expires,
+                        );
+                        let key = st
+                            .identity
+                            .as_ref()
+                            .filter(|h| v.member(&h.recipient).is_some())
+                            .and_then(|h| crypto::person_identity(&h.key).ok())
+                            .and_then(|id| v.unlock_with_identity(&id).ok())
+                            .ok_or_else(|| {
+                                Fail::invalid("this paper key does not unlock the vault")
+                            })?;
+                        unlock_members(&mut st, self.known.as_deref());
+                        key
+                    }
+                };
                 match v.upgrade(&key, None) {
                     Ok(true) => {
                         v.save()?;
@@ -964,7 +1028,6 @@ impl Daemon {
                     Ok(false) => {}
                     Err(e) => log!("upgrading vault {} failed: {e:#}", v.name()),
                 }
-                let duration = Duration::from_secs(duration_secs);
                 let name = v.name();
                 st.unlocked.insert(
                     v.id().to_owned(),
@@ -981,6 +1044,7 @@ impl Daemon {
                     "unlocked vault {name} with a paper key for {}",
                     humantime::format_duration(duration)
                 );
+                backup_after_unlock(&v);
                 Ok((Response::Ok, None))
             }
             Request::Lock { vault_path } => {
@@ -996,6 +1060,37 @@ impl Daemon {
                     }
                 };
                 Ok((Response::Locked { count }, None))
+            }
+            Request::IdentityAddKey { label, recipient } => {
+                let dir = self
+                    .known
+                    .as_deref()
+                    .ok_or_else(|| Fail::internal("no configuration directory"))?;
+                let st = self.lock_state();
+                let held = st.identity.as_ref().ok_or_else(|| {
+                    Fail::new(
+                        ErrorCode::Locked,
+                        "your identity is locked; unlock a vault with your passkey first (`agentpass unlock`)",
+                    )
+                })?;
+                let mut id = Identity::load_from(dir)?
+                    .filter(|i| i.file.recipient == held.recipient)
+                    .ok_or_else(|| Fail::invalid("the identity file changed; unlock again"))?;
+                let label = sanitize_label(Some(label), "Paper key");
+                id.add_key(
+                    &held.key,
+                    IdentityKey {
+                        kind: KeyKind::Paper,
+                        label: label.clone(),
+                        recipient,
+                        credential_id: None,
+                        created: Some(now_rfc3339()),
+                    },
+                )
+                .map_err(|e| Fail::invalid(format!("{e:#}")))?;
+                id.save()?;
+                log!("added paper key \"{label}\" to identity {}", id.file.name);
+                Ok((Response::Ok, None))
             }
             Request::Shutdown => {
                 self.lock_all("shutdown requested");
@@ -1148,6 +1243,22 @@ impl Daemon {
     }
 
     /// Adds a vault file to the sources behind [`Daemon::known_vaults`].
+    /// Unlocks `v` with the held identity if the vault lists it as a member
+    /// (no passkey needed); the message says so.
+    fn unlock_as_member(&self, v: &Vault) -> Option<String> {
+        self.reap();
+        let mut st = self.lock_state();
+        let held = st.identity.as_ref()?;
+        v.member(&held.recipient)?;
+        let expires = held.expires;
+        let key = crypto::person_identity(&held.key)
+            .ok()
+            .and_then(|with| v.unlock_with_identity(&with).ok())?;
+        st.unlocked
+            .insert(v.id().to_owned(), Unlocked::new(v, key, expires));
+        Some(format!("unlocked vault {} with your identity", v.name()))
+    }
+
     fn remember(&self, path: &Path) {
         let Some(dir) = &self.known else { return };
         let noted = crate::source::Registry::load_from(Some(dir.clone()))
@@ -1365,8 +1476,15 @@ impl Daemon {
                 duration_secs,
             } => {
                 let prf = decode_prf(&prf_output)?;
-                complete_unlock(&mut st, token, &credential_id, &prf, duration_secs)
-                    .map(|m| Step::Finished(m, None))
+                complete_unlock(
+                    &mut st,
+                    self.known.as_deref(),
+                    token,
+                    &credential_id,
+                    &prf,
+                    duration_secs,
+                )
+                .map(|m| Step::Finished(m, None))
             }
             proto::FlowCompletion::EditAuth {
                 credential_id,
@@ -1530,7 +1648,7 @@ fn edit_auth(st: &mut State, token: &str, credential_id: &str, prf: &[u8]) -> Re
     let unwrapped = v.unlock_with_passkey(credential_id, prf).map_err(|_| {
         Fail::invalid("the passkey did not unlock this vault (wrong passkey or PRF output)")
     })?;
-    upgrade_on_unlock(&v.path, vault_id, &unwrapped, credential_id, prf);
+    upgrade_on_unlock(&v.path, vault_id, &unwrapped, credential_id, prf, None);
     if let Some(Flow {
         kind: FlowKind::Edit { key, .. },
         ..
@@ -1634,6 +1752,20 @@ fn describe(v: &Vault, action: &ConfirmAction) -> (String, Option<String>) {
             },
             Some("Every secret is re-encrypted to a new vault key.".into()),
         ),
+        ConfirmAction::AddMember {
+            name: member,
+            recipient,
+        } => (
+            format!("Add {member} as a member of vault {name}"),
+            Some(format!(
+                "The identity {recipient} can then open every secret in this vault, \
+                 with any passkey or paper key of that identity."
+            )),
+        ),
+        ConfirmAction::RemoveMember { member } => (
+            format!("Remove member {member} from vault {name}"),
+            Some("Every secret is re-encrypted to a new vault key.".into()),
+        ),
         ConfirmAction::Enroll { owner } => (
             match owner {
                 Some(o) => format!("Add a passkey for {o} to vault {name}"),
@@ -1684,6 +1816,13 @@ fn describe_vault(v: &Vault) -> String {
             " Paper key \"{}\" ({}…).",
             r.label,
             r.recipient.chars().take(16).collect::<String>()
+        ));
+    }
+    for m in &f.members {
+        out.push_str(&format!(
+            " Member {} ({}…).",
+            m.name,
+            m.recipient.chars().take(16).collect::<String>()
         ));
     }
     out.push_str(" Each of these can open every secret in the vault.");
@@ -1797,6 +1936,14 @@ fn check_action(v: &Vault, action: &ConfirmAction) -> Result<(), Fail> {
         }
         ConfirmAction::RemoveKey { passkey, recovery } => {
             find_key(v, passkey.as_deref(), recovery.as_deref())?;
+        }
+        ConfirmAction::AddMember { name, recipient } => {
+            v.check_member(name, recipient)
+                .map_err(|e| Fail::invalid(format!("{e:#}")))?;
+        }
+        ConfirmAction::RemoveMember { member } => {
+            v.find_member(member)
+                .map_err(|e| Fail::new(ErrorCode::NotFound, format!("{e:#}")))?;
         }
         ConfirmAction::Enroll { owner } => {
             if let Some(o) = owner {
@@ -2015,6 +2162,32 @@ fn confirm(st: &mut State, token: &str, credential_id: &str, prf: &[u8]) -> Resu
                 u.key = new;
             }
             format!("Removed {removed} from vault {name} and rotated its key")
+        }
+        ConfirmAction::AddMember {
+            name: member,
+            recipient,
+        } => {
+            require_verified(&v, &key)?;
+            v.add_member(&key, member, recipient, Some(now_rfc3339()))
+                .map_err(|e| Fail::invalid(format!("{e:#}")))?;
+            v.save()?;
+            format!("Added {member} as a member of vault {name}")
+        }
+        ConfirmAction::RemoveMember { member } => {
+            require_verified(&v, &key)?;
+            let i = v
+                .find_member(member)
+                .map_err(|e| Fail::new(ErrorCode::NotFound, format!("{e:#}")))?;
+            let removed = v.file.members.remove(i).name;
+            let new = v
+                .rotate(&key)
+                .map_err(|e| Fail::invalid(format!("{e:#}")))?;
+            v.save()?;
+            if let Some(u) = st.unlocked.get_mut(&vault_id) {
+                u.public = new.public_key();
+                u.key = new;
+            }
+            format!("Removed member {removed} from vault {name} and rotated its key")
         }
     };
     Ok(Step::Finished(message, None))
@@ -2253,6 +2426,7 @@ fn complete_registration(
 }
 fn complete_unlock(
     st: &mut State,
+    dir: Option<&Path>,
     token: &str,
     credential_id: &str,
     prf: &[u8],
@@ -2268,36 +2442,214 @@ fn complete_unlock(
         ));
     }
     let duration = Duration::from_secs(duration_secs);
+    let vault_id = vault_id.clone();
     let v = load_vault(&flow.vault_path)?;
     if v.id() != vault_id {
         return Err(Fail::internal("the vault file changed identity"));
     }
-    let label = v
+    let entry = v
         .passkey(credential_id)
-        .ok_or_else(|| Fail::invalid("this passkey is not enrolled in the vault"))?
-        .label
-        .clone();
+        .ok_or_else(|| Fail::invalid("this passkey is not enrolled in the vault"))?;
+    let label = entry.label.clone();
+    let owner = entry.owner.clone();
     let key = v.unlock_with_passkey(credential_id, prf).map_err(|_| {
         Fail::invalid("the passkey did not unlock this vault (wrong passkey or PRF output)")
     })?;
-    upgrade_on_unlock(&v.path, vault_id, &key, credential_id, prf);
-    let vault_id = vault_id.clone();
+    let expires = Instant::now() + duration;
+    let member = crypto::passkey_identity(prf, credential_id)
+        .ok()
+        .and_then(|with| {
+            settle_identity(
+                st,
+                dir,
+                &with,
+                KeyKind::Passkey,
+                &label,
+                Some(credential_id),
+                owner.as_deref(),
+                expires,
+            )
+        });
+    upgrade_on_unlock(&v.path, &vault_id, &key, credential_id, prf, member);
     let name = v.name();
-    st.unlocked.insert(
-        vault_id,
-        Unlocked {
-            public: key.public_key(),
-            key,
-            path: v.path.clone(),
-            name: name.clone(),
-            unlocked_at: SystemTime::now(),
-            expires: Instant::now() + duration,
-        },
-    );
+    st.unlocked
+        .insert(vault_id, Unlocked::new(&v, key, expires));
+    backup_after_unlock(&v);
+    let others = unlock_members(st, dir);
     Ok(format!(
-        "Unlocked vault {name} with \"{label}\" for {}",
-        humantime::format_duration(duration)
+        "Unlocked vault {name} with \"{label}\" for {}{}",
+        humantime::format_duration(duration),
+        match others {
+            0 => String::new(),
+            1 => ", and one more vault with your identity".to_owned(),
+            n => format!(", and {n} more vaults with your identity"),
+        }
     ))
+}
+
+/// After `with` (a passkey's or paper key's age identity; the passkey of
+/// `owner`, if it names one) opened a vault: opens the person's identity
+/// with it, creates the identity on first use (passkeys only), or adds the
+/// passkey to the identity already held. Returns the identity's name and
+/// recipient when it belongs to the same person, so the vault can take it
+/// as a member. Failures are logged and only cost the identity.
+#[allow(clippy::too_many_arguments)]
+fn settle_identity(
+    st: &mut State,
+    dir: Option<&Path>,
+    with: &age::x25519::Identity,
+    kind: KeyKind,
+    label: &str,
+    credential_id: Option<&str>,
+    owner: Option<&str>,
+    expires: Instant,
+) -> Option<(String, String)> {
+    let dir = dir?;
+    let result = (|| -> Result<Option<(String, String)>> {
+        let recipient = with.to_public().to_string();
+        let entry = IdentityKey {
+            kind,
+            label: label.to_owned(),
+            recipient: recipient.clone(),
+            credential_id: credential_id.map(str::to_owned),
+            created: Some(now_rfc3339()),
+        };
+        let id = match Identity::load_from(dir)? {
+            None if kind == KeyKind::Passkey => {
+                let (id, key) = Identity::create(dir, &identity::default_name(owner), entry)?;
+                id.save()?;
+                log!(
+                    "created identity {} ({}) with passkey \"{label}\"",
+                    id.file.name,
+                    id.file.recipient
+                );
+                hold_identity(st, key, &id, expires);
+                id
+            }
+            None => return Ok(None),
+            // Someone else's passkey (this machine's identity is not theirs).
+            Some(id) if matches!(owner, Some(o) if o != id.file.name) => return Ok(None),
+            Some(id) if id.has_key(&recipient) => {
+                let key = id.open(with)?;
+                hold_identity(st, key, &id, expires);
+                id
+            }
+            Some(mut id) => {
+                let Some(held) = st
+                    .identity
+                    .as_ref()
+                    .filter(|h| h.recipient == id.file.recipient)
+                else {
+                    return Ok(None);
+                };
+                id.add_key(&held.key, entry)?;
+                id.save()?;
+                log!("added passkey \"{label}\" to identity {}", id.file.name);
+                id
+            }
+        };
+        Ok(Some((id.file.name.clone(), id.file.recipient.clone())))
+    })();
+    result.unwrap_or_else(|e| {
+        log!("identity: {e:#}");
+        None
+    })
+}
+
+fn hold_identity(st: &mut State, key: PrivateKey, id: &Identity, expires: Instant) {
+    let expires = match &st.identity {
+        Some(h) if h.recipient == id.file.recipient => h.expires.max(expires),
+        _ => expires,
+    };
+    st.identity = Some(HeldIdentity {
+        key,
+        name: id.file.name.clone(),
+        recipient: id.file.recipient.clone(),
+        expires,
+    });
+}
+
+/// Unlocks every source in the registry that lists the held identity as a
+/// member, until the identity expires. Returns how many it unlocked.
+fn unlock_members(st: &mut State, dir: Option<&Path>) -> usize {
+    let (Some(dir), Some(held)) = (dir, st.identity.as_ref()) else {
+        return 0;
+    };
+    let Ok(with) = crypto::person_identity(&held.key) else {
+        return 0;
+    };
+    let (recipient, expires) = (held.recipient.clone(), held.expires);
+    let sources = crate::source::Registry::load_from(Some(dir.to_owned()))
+        .map(|r| r.sources().to_vec())
+        .unwrap_or_default();
+    let mut count = 0;
+    for s in sources {
+        let Ok(v) = s.load() else { continue };
+        if v.member(&recipient).is_none()
+            || st
+                .unlocked
+                .get(v.id())
+                .is_some_and(|u| u.expires >= expires)
+        {
+            continue;
+        }
+        match v.unlock_with_identity(&with) {
+            Ok(key) => {
+                log!("unlocked vault {} with your identity", v.name());
+                st.unlocked
+                    .insert(v.id().to_owned(), Unlocked::new(&v, key, expires));
+                count += 1;
+            }
+            Err(e) => log!("vault {} lists you but did not open: {e:#}", v.name()),
+        }
+    }
+    count
+}
+
+/// Runs `agentpass backup` in every backup directory where the emergency
+/// export of the vault just unlocked is due, so it gets written while the
+/// vault is open instead of waiting for a daily run that meets an unlocked
+/// vault. The run asks this daemon for the export over the socket, so it
+/// is a child process; its result lands in that directory's status.json.
+fn backup_after_unlock(v: &Vault) {
+    if cfg!(test) {
+        return;
+    }
+    let due = crate::backup::exports_due(v);
+    if due.is_empty() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let name = v.name();
+    std::thread::spawn(move || {
+        for (dir, every) in due {
+            let days = (every.as_secs() / (24 * 3600)).max(1);
+            let run = std::process::Command::new(&exe)
+                .arg("backup")
+                .arg("--dir")
+                .arg(&dir)
+                .arg("--export-days")
+                .arg(days.to_string())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            match run {
+                Ok(s) => log!(
+                    "backup of {} after unlocking vault {name}: {}",
+                    dir.display(),
+                    if s.success() {
+                        "ok"
+                    } else {
+                        "failed, see status.json there"
+                    }
+                ),
+                Err(e) => log!("starting the backup of {} failed: {e}", dir.display()),
+            }
+        }
+    });
 }
 
 /// Moves a vault to format version 2 with the key that just unlocked it. A
@@ -2308,6 +2660,7 @@ fn upgrade_on_unlock(
     key: &PrivateKey,
     credential_id: &str,
     prf: &[u8],
+    member: Option<(String, String)>,
 ) {
     let result = (|| -> Result<Option<String>> {
         let _guard = vault::lock_for_update(path)?;
@@ -2315,7 +2668,14 @@ fn upgrade_on_unlock(
         if v.id() != vault_id {
             bail!("the vault file changed identity");
         }
-        if !v.upgrade(key, Some((credential_id, prf)))? {
+        let mut changed = v.upgrade(key, Some((credential_id, prf)))?;
+        if let Some((name, recipient)) = &member {
+            if v.adopt_member(key, name, recipient, Some(now_rfc3339()))? {
+                log!("vault {} now opens with the identity of {name}", v.name());
+                changed = true;
+            }
+        }
+        if !changed {
             return Ok(None);
         }
         v.save()?;

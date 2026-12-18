@@ -579,11 +579,25 @@ pub fn parse_recipient(s: &str) -> Result<age::x25519::Recipient, CryptoError> {
 /// key file is also encrypted to it, so the daemon can read the metadata
 /// digest in it with nothing but the vault key.
 fn self_identity(key: &PrivateKey) -> Result<age::x25519::Identity, CryptoError> {
+    derived_identity(b"agentpass v2 self recipient", b"vault key file", key)
+}
+
+/// The age identity of a person ([`crate::identity`]): an X25519 secret
+/// derived from the identity's private key. Vaults name its recipient as a
+/// member and encrypt their vault key file to it.
+pub fn person_identity(key: &PrivateKey) -> Result<age::x25519::Identity, CryptoError> {
+    derived_identity(b"agentpass identity", b"person", key)
+}
+
+fn derived_identity(
+    salt: &[u8],
+    info: &[u8],
+    key: &PrivateKey,
+) -> Result<age::x25519::Identity, CryptoError> {
     use bech32::ToBase32;
-    let hk = Hkdf::<Sha256>::new(Some(b"agentpass v2 self recipient"), key.0.as_slice());
+    let hk = Hkdf::<Sha256>::new(Some(salt), key.0.as_slice());
     let mut sk = Zeroizing::new([0u8; KEY_LEN]);
-    hk.expand(b"vault key file", sk.as_mut())
-        .expect("valid HKDF length");
+    hk.expand(info, sk.as_mut()).expect("valid HKDF length");
     let encoded = Zeroizing::new(
         bech32::encode("age-secret-key-", sk.to_base32(), bech32::Variant::Bech32)
             .map_err(|_| CryptoError::Malformed)?
@@ -603,6 +617,35 @@ pub fn seal_vault_key(
     recipients: &[String],
     digest: &[u8; DIGEST_LEN],
 ) -> Result<String, CryptoError> {
+    seal_key(key, recipients, self_identity(key)?.to_public(), digest)
+}
+
+/// Encrypts a person's identity key as an ASCII-armored age file to the
+/// keys that unlock it (passkeys, paper keys) and to the identity itself.
+pub fn seal_identity_key(key: &PrivateKey, recipients: &[String]) -> Result<String, CryptoError> {
+    seal_key(key, recipients, person_identity(key)?.to_public(), &[])
+}
+
+/// Decrypts an identity file with one of its keys and checks the identity
+/// against its recipient (`age1…`).
+pub fn open_identity_key(
+    armored: &str,
+    with: &dyn age::Identity,
+    recipient: &str,
+) -> Result<PrivateKey, CryptoError> {
+    let (key, _) = read_vault_key(armored, with)?;
+    if person_identity(&key)?.to_public().to_string() != recipient {
+        return Err(CryptoError::Decrypt);
+    }
+    Ok(key)
+}
+
+fn seal_key(
+    key: &PrivateKey,
+    recipients: &[String],
+    own: age::x25519::Recipient,
+    trailer: &[u8],
+) -> Result<String, CryptoError> {
     use std::io::Write;
     let mut parsed = recipients
         .iter()
@@ -611,7 +654,7 @@ pub fn seal_vault_key(
     if parsed.is_empty() {
         return Err(CryptoError::Malformed);
     }
-    parsed.push(self_identity(key)?.to_public());
+    parsed.push(own);
     let encryptor =
         age::Encryptor::with_recipients(parsed.iter().map(|r| r as &dyn age::Recipient))
             .map_err(|_| CryptoError::Malformed)?;
@@ -619,7 +662,7 @@ pub fn seal_vault_key(
     let armor = age::armor::ArmoredWriter::wrap_output(&mut out, age::armor::Format::AsciiArmor)?;
     let mut w = encryptor.wrap_output(armor)?;
     w.write_all(key.0.as_slice())?;
-    w.write_all(digest)?;
+    w.write_all(trailer)?;
     w.finish()?.finish()?;
     String::from_utf8(out).map_err(|_| CryptoError::Malformed)
 }
@@ -869,5 +912,34 @@ mod tests {
         assert!(seal_vault_key(&k, &[], &[0; DIGEST_LEN]).is_err());
         assert!(seal_vault_key(&k, &["nope".into()], &[0; DIGEST_LEN]).is_err());
         assert!(open_vault_key("garbage", &pk, &p).is_err());
+    }
+
+    #[test]
+    fn identity_key_opens_with_its_keys_and_matches_its_recipient() {
+        let (id, _) = setup();
+        let recipient = person_identity(&id).unwrap().to_public().to_string();
+        assert!(recipient.starts_with("age1"));
+        // Not the vault's self recipient of the same key.
+        assert_ne!(
+            recipient,
+            self_identity(&id).unwrap().to_public().to_string()
+        );
+        let pk = passkey_identity(&[2u8; 32], "cred").unwrap();
+        let paper = age::x25519::Identity::generate();
+        let file = seal_identity_key(
+            &id,
+            &[pk.to_public().to_string(), paper.to_public().to_string()],
+        )
+        .unwrap();
+        for with in [&pk, &paper] {
+            let got = open_identity_key(&file, with, &recipient).unwrap();
+            assert_eq!(got.expose(), id.expose());
+        }
+        let stranger = age::x25519::Identity::generate();
+        assert!(open_identity_key(&file, &stranger, &recipient).is_err());
+        let (other, _) = setup();
+        let other_recipient = person_identity(&other).unwrap().to_public().to_string();
+        assert!(open_identity_key(&file, &pk, &other_recipient).is_err());
+        assert!(seal_identity_key(&id, &[]).is_err());
     }
 }

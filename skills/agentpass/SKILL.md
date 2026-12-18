@@ -88,7 +88,7 @@ Every item says what agents may do with it (`agents` in `list --json`):
 
 Don't work around exit 1; editing the vault file does not open an item (the access is sealed into every value). Every read, fill and payment lands in the audit log (`agentpass audit`). Paper keys (`recovery`), `unlock --paper-key` and `export --keepass` are for the user at a terminal; never run them yourself.
 
-Only with confirmation: whatever gives agents more needs the user to confirm it with a passkey in the browser: `meta --agents use` or `--agents fill` on a narrower item (or a `--type` that opens an item), `mandate`, `name --scope/--owner`, `passkey add|remove`, `verify --accept`, `meta --url/--username/--type` on a stored item, `recovery add|remove`, `get --reveal` of a closed item, `export --keepass`. These commands block until the confirmation is done, so don't run them yourself: tell the user the exact command to run in their terminal and what it changes. If the user declines, accept it. Restricting works directly: `meta --agents fill` (needs the vault unlocked) or `meta --agents none`. Importing another password manager (`import --from …`) is the user's job: their CSV export holds every password in plain text, so never read or open it.
+Only with confirmation: whatever gives agents more needs the user to confirm it with a passkey in the browser: `meta --agents use` or `--agents fill` on a narrower item (or a `--type` that opens an item), `mandate`, `name --scope/--owner`, `passkey add|remove`, `verify --accept`, `meta --url/--username/--type` on a stored item, `recovery add|remove`, `member add|rm`, `identity paper`, `get --reveal` of a closed item, `export --keepass`. These commands block until the confirmation is done, so don't run them yourself: tell the user the exact command to run in their terminal and what it changes. If the user declines, accept it. Restricting works directly: `meta --agents fill` (needs the vault unlocked) or `meta --agents none`. Importing another password manager (`import --from …`) is the user's job: their CSV export holds every password in plain text, so never read or open it.
 
 ## Paying with a card: only with a mandate
 
@@ -152,6 +152,8 @@ When the user wants to move only some rows of another password manager's CSV exp
 Secret names may contain folders: `production/DB_PASSWORD`, `testing/DB_PASSWORD`. Choose the folder matching the environment the user asked for.
 
 agentpass uses the `*.agentpass.toml` in the current directory (or the nearest parent that has one). If a directory has several, commands exit with code **2** and list them; then add `--file <path>` (relative to the current directory) to every command. For a vault elsewhere use its address (`source:key`, from `agentpass find`); `agentpass sources add <vault file> --name <name>` registers one that is missing. If it's unclear which vault the task needs, ask the user.
+
+One passkey unlock can open several vaults: the user's identity (`agentpass identity`) is a member of every vault they unlocked with their passkey, so `agentpass unlock` may answer "Unlocked vault X with your identity" without a link. To give another person a vault, the user runs `agentpass member add <name> <their age1… from agentpass identity>`.
 
 ## Exit codes
 
