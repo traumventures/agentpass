@@ -51,6 +51,10 @@ pub struct VaultFile {
     /// Paper keys: age recipients whose secret half is printed, not stored.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recovery: Vec<RecoveryEntry>,
+    /// People whose identity ([`crate::identity`]) opens the vault: the
+    /// vault key file is encrypted to their recipients as well.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<MemberEntry>,
     /// Items by name (`secrets` in version 1 files).
     #[serde(default, rename = "items", alias = "secrets")]
     pub secrets: BTreeMap<String, Item>,
@@ -76,6 +80,7 @@ impl VaultFile {
             vault_key: None,
             passkeys: Vec::new(),
             recovery: Vec::new(),
+            members: Vec::new(),
             secrets: BTreeMap::new(),
         }
     }
@@ -130,6 +135,16 @@ pub struct RecoveryEntry {
     pub recipient: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemberEntry {
+    /// Who it is (the name of their identity, like an owner handle).
+    pub name: String,
+    /// age recipient (`age1…`) of their identity.
+    pub recipient: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -761,6 +776,17 @@ impl Vault {
         recovery.sort_unstable();
         parts.push(format!("recovery {}", recovery.len()));
         parts.extend(recovery.into_iter().map(str::to_owned));
+        // Only when there are members, so the digests of vaults written
+        // before members existed stay valid.
+        if !f.members.is_empty() {
+            let mut members: Vec<&MemberEntry> = f.members.iter().collect();
+            members.sort_by(|a, b| a.recipient.cmp(&b.recipient));
+            parts.push(format!("members {}", members.len()));
+            for m in members {
+                parts.push(m.name.clone());
+                parts.push(m.recipient.clone());
+            }
+        }
         parts
     }
 
@@ -825,14 +851,93 @@ impl Vault {
         self.file.passkeys.iter().filter(|p| p.recipient.is_none())
     }
 
-    /// Everyone the vault key file is encrypted to: v2 passkeys, paper keys.
+    /// Everyone the vault key file is encrypted to: v2 passkeys, paper keys
+    /// and members' identities.
     pub fn recipients(&self) -> Vec<String> {
         self.file
             .passkeys
             .iter()
             .filter_map(|p| p.recipient.clone())
             .chain(self.file.recovery.iter().map(|r| r.recipient.clone()))
+            .chain(self.file.members.iter().map(|m| m.recipient.clone()))
             .collect()
+    }
+
+    /// The member whose identity has `recipient`.
+    pub fn member(&self, recipient: &str) -> Option<&MemberEntry> {
+        self.file.members.iter().find(|m| m.recipient == recipient)
+    }
+
+    /// Checks a new member: a valid name (an owner when the vault has
+    /// owners), an age recipient not already in the vault.
+    pub fn check_member(&self, name: &str, recipient: &str) -> Result<()> {
+        if !valid_owner(name) {
+            bail!("member name: at most 64 printable characters");
+        }
+        crypto::parse_recipient(recipient)
+            .map_err(|_| anyhow!("not an age X25519 recipient (age1…)"))?;
+        if self.recipients().iter().any(|r| r == recipient) {
+            bail!("this identity already opens vault {}", self.name());
+        }
+        if self.file.members.iter().any(|m| m.name == name) {
+            bail!("vault {} already has a member called {name}", self.name());
+        }
+        if !self.file.owners.is_empty() && !self.file.owners.iter().any(|o| o == name) {
+            bail!(
+                "{name} is not an owner of vault {}; add them with `agentpass name --owner` first",
+                self.name()
+            );
+        }
+        Ok(())
+    }
+
+    /// Adds a member and re-encrypts the vault key file to it. Only after a
+    /// person confirmed it or [`Vault::meta_state`] was `Valid`.
+    pub fn add_member(
+        &mut self,
+        key: &PrivateKey,
+        name: &str,
+        recipient: &str,
+        added: Option<String>,
+    ) -> Result<()> {
+        self.check_member(name, recipient)?;
+        self.file.members.push(MemberEntry {
+            name: name.to_owned(),
+            recipient: recipient.to_owned(),
+            added,
+        });
+        self.reseal_vault_key(key)
+    }
+
+    /// Makes the identity `recipient` of `name` a member of a vault that is
+    /// open with `key`, if the vault's keys are signed (`Valid`) and it fits
+    /// ([`Vault::check_member`]). This is how vaults move to identities: the
+    /// first unlock with a person's passkey adds their identity. Returns
+    /// whether it was added.
+    pub fn adopt_member(
+        &mut self,
+        key: &PrivateKey,
+        name: &str,
+        recipient: &str,
+        added: Option<String>,
+    ) -> Result<bool> {
+        if self.member(recipient).is_some()
+            || self.meta_state(key) != MetaCheck::Valid
+            || self.check_member(name, recipient).is_err()
+        {
+            return Ok(false);
+        }
+        self.add_member(key, name, recipient, added)?;
+        Ok(true)
+    }
+
+    /// Index of the member called `query` (or with that recipient).
+    pub fn find_member(&self, query: &str) -> Result<usize> {
+        self.file
+            .members
+            .iter()
+            .position(|m| m.name == query || m.recipient == query)
+            .ok_or_else(|| anyhow!("vault {} has no member {query:?}", self.name()))
     }
 
     /// Re-encrypts the vault key file to the current recipients, with the
@@ -1787,6 +1892,112 @@ mod tests {
         // The last recipient cannot be removed.
         v.file.recovery.clear();
         assert!(v.rotate(&new).is_err());
+    }
+
+    fn person() -> (PrivateKey, age::x25519::Identity, String) {
+        let key = PrivateKey::generate().unwrap();
+        let id = crypto::person_identity(&key).unwrap();
+        let recipient = id.to_public().to_string();
+        (key, id, recipient)
+    }
+
+    #[test]
+    fn a_member_opens_the_vault_with_the_identity_and_loses_it_on_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut v, key) = new_vault(dir.path());
+        v.set_secret("A", b"a", None).unwrap();
+        // The digest of a vault without members is what older versions wrote.
+        let before = v.meta_parts();
+        assert!(!before.iter().any(|p| p.starts_with("members")));
+        assert_eq!(v.meta_state(&key), MetaCheck::Valid);
+
+        let (_, philipp, philipp_r) = person();
+        assert!(v.check_member("philipp", "nope").is_err());
+        v.add_member(&key, "philipp", &philipp_r, None).unwrap();
+        assert!(v.add_member(&key, "philipp", &philipp_r, None).is_err());
+        v.save().unwrap();
+        let mut v = Vault::load(&v.path).unwrap();
+        assert_eq!(v.meta_state(&key), MetaCheck::Valid);
+        assert_eq!(
+            v.unlock_with_identity(&philipp).unwrap().expose(),
+            key.expose()
+        );
+
+        // A member written into the file by hand gets nothing and breaks
+        // the signature, so nothing re-encrypts to it on its own.
+        let (_, _, mallory_r) = person();
+        let mut edited = Vault::load(&v.path).unwrap();
+        edited.file.members.push(MemberEntry {
+            name: "mallory".into(),
+            recipient: mallory_r.clone(),
+            added: None,
+        });
+        assert_eq!(edited.meta_state(&key), MetaCheck::Invalid);
+        assert!(!edited.adopt_member(&key, "eve", &person().2, None).unwrap());
+
+        // Removing a member rotates the key: the identity opens no more.
+        let i = v.find_member("philipp").unwrap();
+        v.file.members.remove(i);
+        let new = v.rotate(&key).unwrap();
+        assert!(v.unlock_with_identity(&philipp).is_err());
+        assert_eq!(open(&v, &new, "A", "value"), b"a");
+        assert!(v.find_member("philipp").is_err());
+    }
+
+    #[test]
+    fn unlocking_adopts_the_identity_only_into_signed_vaults_and_owners() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut v, key) = new_vault(dir.path());
+        let (_, me, me_r) = person();
+        assert!(v.adopt_member(&key, "leonard", &me_r, None).unwrap());
+        assert!(
+            !v.adopt_member(&key, "leonard", &me_r, None).unwrap(),
+            "once"
+        );
+        assert_eq!(v.unlock_with_identity(&me).unwrap().expose(), key.expose());
+        assert_eq!(v.meta_state(&key), MetaCheck::Valid);
+
+        // With owners, only an owner's identity joins.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut owned, key2) = new_vault(dir2.path());
+        owned.file.owners = vec!["philipp".into()];
+        owned.reseal_vault_key(&key2).unwrap();
+        assert!(!owned.adopt_member(&key2, "leonard", &me_r, None).unwrap());
+        assert!(owned.adopt_member(&key2, "philipp", &me_r, None).unwrap());
+
+        // A vault whose signature does not match its keys is left alone.
+        let dir3 = tempfile::tempdir().unwrap();
+        let (mut unsigned, key3) = new_vault(dir3.path());
+        let recipients = unsigned.recipients();
+        unsigned.file.vault_key =
+            Some(crypto::seal_vault_key(&key3, &recipients, &[0; crypto::DIGEST_LEN]).unwrap());
+        assert_eq!(unsigned.meta_state(&key3), MetaCheck::Invalid);
+        assert!(!unsigned
+            .adopt_member(&key3, "leonard", &me_r, None)
+            .unwrap());
+    }
+
+    #[test]
+    fn vaults_with_members_stay_readable_as_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut v, key) = new_vault(dir.path());
+        v.set_secret("A", b"a", None).unwrap();
+        v.save().unwrap();
+        // No members: the file has no `members` and keeps version 2.
+        let text = std::fs::read_to_string(&v.path).unwrap();
+        assert!(!text.contains("members"));
+        assert!(text.contains("version = 2"));
+        let (_, _, r) = person();
+        v.add_member(&key, "philipp", &r, Some("2026-12-18T00:00:00Z".into()))
+            .unwrap();
+        v.save().unwrap();
+        let text = std::fs::read_to_string(&v.path).unwrap();
+        assert!(text.contains("[[members]]"));
+        assert!(text.contains("version = 2"));
+        // The passkey still opens it, and so do the fields.
+        let v = Vault::load(&v.path).unwrap();
+        let k = v.unlock_with_passkey("cred", &PRF).unwrap();
+        assert_eq!(open(&v, &k, "A", "value"), b"a");
     }
 
     #[test]
