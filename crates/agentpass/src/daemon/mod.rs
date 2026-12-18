@@ -697,6 +697,7 @@ impl Daemon {
                     "unlocked vault {name} with a paper key for {}",
                     humantime::format_duration(duration)
                 );
+                backup_after_unlock(&v);
                 Ok((Response::Ok, None))
             }
             Request::Lock { vault_path } => {
@@ -1906,10 +1907,57 @@ fn complete_unlock(
             expires: Instant::now() + duration,
         },
     );
+    backup_after_unlock(&v);
     Ok(format!(
         "Unlocked vault {name} with \"{label}\" for {}",
         humantime::format_duration(duration)
     ))
+}
+
+/// Runs `agentpass backup` in every backup directory where the emergency
+/// export of the vault just unlocked is due, so it gets written while the
+/// vault is open instead of waiting for a daily run that meets an unlocked
+/// vault. The run asks this daemon for the export over the socket, so it
+/// is a child process; its result lands in that directory's status.json.
+fn backup_after_unlock(v: &Vault) {
+    if cfg!(test) {
+        return;
+    }
+    let due = crate::backup::exports_due(v);
+    if due.is_empty() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let name = v.name();
+    std::thread::spawn(move || {
+        for (dir, every) in due {
+            let days = (every.as_secs() / (24 * 3600)).max(1);
+            let run = std::process::Command::new(&exe)
+                .arg("backup")
+                .arg("--dir")
+                .arg(&dir)
+                .arg("--export-days")
+                .arg(days.to_string())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            match run {
+                Ok(s) => log!(
+                    "backup of {} after unlocking vault {name}: {}",
+                    dir.display(),
+                    if s.success() {
+                        "ok"
+                    } else {
+                        "failed, see status.json there"
+                    }
+                ),
+                Err(e) => log!("starting the backup of {} failed: {e}", dir.display()),
+            }
+        }
+    });
 }
 
 /// Moves a vault to format version 2 with the key that just unlocked it. A

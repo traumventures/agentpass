@@ -1012,11 +1012,18 @@ fn backup_copies_exports_commits_and_pushes() {
     };
     let run = || crate::backup::run_backup_with(&opts, vec![path.clone()], &export);
 
-    // Locked and never exported: copied, but not ok.
+    // Locked and never exported: copied and ok, the export waits for
+    // the next unlock.
     let s = run();
-    assert!(!s.ok);
+    assert!(s.ok, "{s:?}");
+    assert!(s.vaults[0].error.is_none(), "{s:?}");
+    assert!(s.vaults[0].export.is_none(), "{s:?}");
     assert!(
-        s.vaults[0].error.as_deref().unwrap().contains("missing"),
+        s.vaults[0]
+            .export_note
+            .as_deref()
+            .unwrap()
+            .contains("next unlock"),
         "{s:?}"
     );
     assert!(backup.join(&s.vaults[0].file).exists());
