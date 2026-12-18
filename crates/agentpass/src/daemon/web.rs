@@ -125,10 +125,17 @@ async fn guard(State(_d): State<Arc<Daemon>>, req: Request, next: Next) -> Respo
     resp
 }
 
+/// Tokens are base64url, so the token ends at the first other character:
+/// a link copied from the terminal together with the next line arrives as
+/// `<token>%20flow:%20<id>` and must still open (Werk WRK-669).
 fn flow_token(headers: &HeaderMap) -> Result<&str, Fail> {
     headers
         .get(proto::TOKEN_HEADER)
         .and_then(|h| h.to_str().ok())
+        .and_then(|t| {
+            t.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+                .next()
+        })
         .filter(|t| !t.is_empty())
         .ok_or(Fail {
             code: ErrorCode::Invalid,
@@ -287,6 +294,24 @@ mod tests {
         ] {
             assert!(!local_host(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn flow_token_ignores_text_pasted_after_the_link() {
+        let token = "EoNq47XTCE3nSNCwhM_wbaTSyL41C6vbj5dP-nFnLyw";
+        for sent in [
+            token.to_owned(),
+            format!("{token}%20flow:%209b3b0e72dc6eae763f59159d"),
+            format!("{token} flow: 9b3b0e72dc6eae763f59159d"),
+            format!("{token}."),
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(proto::TOKEN_HEADER, HeaderValue::from_str(&sent).unwrap());
+            assert_eq!(flow_token(&h).ok(), Some(token), "{sent}");
+        }
+        let mut h = HeaderMap::new();
+        h.insert(proto::TOKEN_HEADER, HeaderValue::from_static("%20x"));
+        assert!(flow_token(&h).is_err());
     }
 
     #[test]
