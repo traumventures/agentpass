@@ -417,7 +417,8 @@ enum Command {
     /// Back up the vaults: copies the (encrypted) vault files into a git
     /// repository, writes an emergency export per vault (every item as
     /// KeePass, encrypted to the paper keys) once a week while the vault
-    /// is unlocked, commits and pushes to every remote of the repository.
+    /// is unlocked (the daemon runs a backup right after an unlock when
+    /// one is due), commits and pushes to every remote of the repository.
     /// Writes status.json there; exits non-zero when something failed.
     Backup {
         /// The backup repository (default ~/.local/share/agentpass/backup).

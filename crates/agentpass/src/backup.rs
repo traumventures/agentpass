@@ -277,12 +277,71 @@ Without agentpass, with a paper key and the `age` tool:\n\n\
 KeePassXC with the password `agentpass` (the age layer is the protection), then delete it \
 when done.\n";
 
+/// Backup directories `agentpass backup` ran on, one `<export seconds>\t<dir>`
+/// per line, for [`exports_due`].
+fn backup_dirs_file() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("agentpass").join("backup-dirs"))
+}
+
+fn remember_backup_dir(dir: &Path, export_every: Duration) -> Result<()> {
+    let file = backup_dirs_file().context("no config directory")?;
+    let line = format!("{}\t{}", export_every.as_secs(), dir.display());
+    let old = std::fs::read_to_string(&file).unwrap_or_default();
+    let mut lines: Vec<&str> = old
+        .lines()
+        .filter(|l| l.split_once('\t').is_some_and(|(_, d)| Path::new(d) != dir))
+        .collect();
+    lines.push(&line);
+    let new = lines.join("\n") + "\n";
+    if new != old {
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        write_private(&file, new.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// The backup directories (with their export interval) in which the
+/// emergency export of `v` is due: missing or older than the interval.
+/// The daemon runs a backup there right after an unlock, because on a
+/// machine where vaults are unlocked only now and then (a server, a
+/// devbox) the daily run would rarely meet an unlocked vault.
+pub fn exports_due(v: &Vault) -> Vec<(PathBuf, Duration)> {
+    if v.file.secrets.is_empty() || v.file.recovery.is_empty() {
+        return vec![];
+    }
+    let Some(file) = backup_dirs_file() else {
+        return vec![];
+    };
+    let (_, export) = backup_names(v);
+    std::fs::read_to_string(file)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let (secs, dir) = l.split_once('\t')?;
+            Some((PathBuf::from(dir), Duration::from_secs(secs.parse().ok()?)))
+        })
+        .filter(|(dir, every)| {
+            dir.join(".git").exists()
+                && std::fs::metadata(dir.join(&export))
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_none_or(|age| age >= *every)
+        })
+        .collect()
+}
+
 /// One backup run: copies the vault files into the git repository at
 /// `dir`, writes emergency exports that are due (for vaults the daemon
 /// has unlocked), commits, pushes to every remote and writes
-/// `status.json`. A locked vault delays its export; it is an error only
-/// when the last export is older than twice `export_every`.
+/// `status.json`. A locked vault only delays its export (noted in
+/// `exportNote`): the daemon writes it at the next unlock (see
+/// [`exports_due`]), so nothing short of an unlock would help.
 pub fn run_backup(opts: &BackupOptions) -> BackupStatus {
+    // Only lets the daemon catch up exports; the run itself does not need it.
+    let _ = remember_backup_dir(&opts.dir, opts.export_every);
     let client = crate::ipc::Client::existing();
     let export = |vault: &Path, out: &Path| {
         client
@@ -307,6 +366,10 @@ pub fn run_backup_with(
     known: Vec<PathBuf>,
     export: &Exporter,
 ) -> BackupStatus {
+    // The daily run and one after an unlock may meet; git in the same
+    // repository at once fails on its index lock.
+    let _ = std::fs::create_dir_all(&opts.dir);
+    let _guard = crate::vault::lock_for_update(&opts.dir.join("status.json"));
     let previous: Option<BackupStatus> = std::fs::read(opts.dir.join("status.json"))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok());
@@ -405,7 +468,8 @@ fn backup_into(
     Ok(())
 }
 
-fn backup_vault(opts: &BackupOptions, v: &Vault, export_to: &Exporter) -> VaultBackup {
+/// The copy and the emergency export of `v`, relative to a backup directory.
+fn backup_names(v: &Vault) -> (String, String) {
     let stem = v
         .path
         .file_name()
@@ -414,8 +478,14 @@ fn backup_vault(opts: &BackupOptions, v: &Vault, export_to: &Exporter) -> VaultB
         .unwrap_or("vault")
         .to_owned();
     let base = format!("{stem}-{}", v.id().chars().take(8).collect::<String>());
-    let file = format!("vaults/{base}.agentpass.toml");
-    let export = format!("exports/{base}{EMERGENCY_SUFFIX}");
+    (
+        format!("vaults/{base}.agentpass.toml"),
+        format!("exports/{base}{EMERGENCY_SUFFIX}"),
+    )
+}
+
+fn backup_vault(opts: &BackupOptions, v: &Vault, export_to: &Exporter) -> VaultBackup {
+    let (file, export) = backup_names(v);
     let mut out = VaultBackup {
         name: v.name(),
         id: v.id().to_owned(),
@@ -474,13 +544,17 @@ fn backup_vault(opts: &BackupOptions, v: &Vault, export_to: &Exporter) -> VaultB
                 .downcast_ref::<crate::ipc::DaemonError>()
                 .is_none_or(|d| d.code == crate::ipc::ErrorCode::Locked);
             let message = format!("{e:#}");
-            let overdue = age.is_none_or(|a| a >= opts.export_every * 2);
-            if locked && !overdue {
-                out.export_note = Some(format!("export waits for the next unlock: {message}"));
-            } else if locked {
-                out.error = Some(format!(
-                    "the emergency export is {}; it is written while the vault is unlocked ({message})",
-                    if age.is_none() { "missing" } else { "overdue" }
+            // Not an error: the copy is backed up and opens with a paper
+            // key, and the daemon writes the export at the next unlock. A
+            // failed export of an unlocked vault (below) is one.
+            if locked {
+                out.export_note = Some(format!(
+                    "{}; it is written at the next unlock ({message})",
+                    if age.is_none() {
+                        "no emergency export yet"
+                    } else {
+                        "the emergency export is due"
+                    }
                 ));
             } else {
                 out.error = Some(message);
