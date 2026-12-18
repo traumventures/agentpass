@@ -13,6 +13,7 @@ use crate::ipc::{
     Client, ConfirmAction, DaemonError, ErrorCode, FlowState, Request, Response, VaultStatus,
 };
 use crate::secmem::{self, SecureBuf};
+use crate::source;
 use crate::vault::{self, Vault};
 
 pub const EXIT_OK: i32 = 0;
@@ -24,11 +25,13 @@ pub const EXIT_TIMEOUT: i32 = 5;
 
 const AFTER_HELP: &str = "\
 Typical agent workflow:
+  agentpass find github               # every vault you can reach: source:key
   agentpass get GITHUB_TOKEN          # exit code 3 means the vault is locked
   agentpass unlock                    # prints a link; the user unlocks for 24h
   agentpass wait                      # blocks until the user has unlocked
   agentpass get GITHUB_TOKEN | gh auth login --with-token
   agentpass run -e NPM_TOKEN -- npm publish
+  agentpass get kajo:production/DB_URL | psql -f -   # a vault elsewhere
 
 Teach your coding agent: `agentpass init-skill` (or `agentpass skill`).
 
@@ -171,6 +174,26 @@ enum Command {
         #[arg(short, long)]
         recursive: bool,
     },
+    /// Search every source (and the vault here) by name, description, URL,
+    /// username or label; prints `source:key` addresses for `get` and `run`.
+    /// Works while locked; never shows a value.
+    Find {
+        /// Words that must all appear; none lists everything.
+        query: Vec<String>,
+        /// Only items of this type (secret, login, card, note, ...).
+        #[arg(long = "type", value_name = "TYPE")]
+        kind: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// The sources: every vault you can reach, by short name.
+    #[command(args_conflicts_with_subcommands = true)]
+    Sources {
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        cmd: Option<SourcesCommand>,
+    },
     /// List secret names and descriptions. Works while locked.
     #[command(alias = "ls")]
     List {
@@ -209,6 +232,7 @@ enum Command {
     },
     /// Write a secret's value to stdout, for piping into another command.
     Get {
+        /// `KEY`, or `SOURCE:KEY` for a vault elsewhere (see `find`).
         key: String,
         /// Allow printing to a terminal.
         #[arg(long)]
@@ -236,7 +260,8 @@ enum Command {
     /// Run a command with secrets in its environment.
     #[command(arg_required_else_help = true)]
     Run {
-        /// Secret to export: KEY, or NAME=KEY to use another variable name.
+        /// Secret to export: KEY or SOURCE:KEY, or NAME=... to use another
+        /// variable name (default: the last part of the key).
         #[arg(short = 'e', long = "env", value_name = "[NAME=]KEY", required = true)]
         env: Vec<String>,
         /// Command and arguments.
@@ -410,6 +435,26 @@ enum Command {
 }
 
 #[derive(Subcommand)]
+enum SourcesCommand {
+    /// List the sources (the default).
+    #[command(alias = "ls")]
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Register a vault file (or the vault of a directory) as a source.
+    Add {
+        path: PathBuf,
+        /// Short name used in addresses (`NAME:key`); default: from the vault's name.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Forget a source; the vault file stays.
+    #[command(alias = "rm")]
+    Remove { name: String },
+}
+
+#[derive(Subcommand)]
 enum PasskeyCommand {
     /// Register another passkey (a second security key, or a co-owner's).
     /// An enrolled passkey confirms it first; the vault stays locked.
@@ -442,8 +487,8 @@ enum RecoveryCommand {
     Add {
         #[arg(long)]
         label: Option<String>,
-        /// Add the key to every known vault (`~/.config/agentpass/known-vaults`
-        /// and this directory's) that does not have it yet. Empty vaults are
+        /// Add the key to every registered source (`agentpass sources`)
+        /// and this directory's vault that does not have it yet. Empty vaults are
         /// left out.
         #[arg(long)]
         all: bool,
@@ -1290,6 +1335,100 @@ fn run(cli: Cli) -> Result<i32> {
             }
             Ok(EXIT_OK)
         }
+        Command::Find { query, kind, json } => {
+            let vaults = source::Registry::load()?.vaults(vault_arg);
+            let hits = source::find(&vaults, &query.join(" "), kind.as_deref());
+            if json {
+                println!("{}", serde_json::to_string_pretty(&hits)?);
+                return Ok(EXIT_OK);
+            }
+            if hits.is_empty() {
+                return Err(exit(EXIT_NOT_FOUND, "nothing found"));
+            }
+            let width = hits.iter().map(|h| h.address.len()).max().unwrap_or(0);
+            for h in &hits {
+                let mut parts = Vec::new();
+                if h.kind != "secret" {
+                    parts.push(format!("[{}]", h.kind));
+                }
+                parts.extend(h.username.iter().cloned());
+                parts.extend(h.url.iter().cloned());
+                parts.extend(h.description.iter().cloned());
+                println!("{:width$}  {}", h.address, parts.join("  "));
+            }
+            Ok(EXIT_OK)
+        }
+        Command::Sources { json, cmd } => {
+            let mut registry = source::Registry::load()?;
+            match cmd.unwrap_or(SourcesCommand::List { json }) {
+                SourcesCommand::List { json } => {
+                    let rows: Vec<_> = registry
+                        .sources()
+                        .iter()
+                        .map(|s| {
+                            let v = s.load().ok();
+                            serde_json::json!({
+                                "name": s.name,
+                                "kind": s.kind.as_str(),
+                                "path": s.path,
+                                "vault": v.as_ref().map(Vault::name),
+                                "items": v.as_ref().map(|v| v.file.secrets.len()),
+                            })
+                        })
+                        .collect();
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&rows)?);
+                    } else if rows.is_empty() {
+                        println!(
+                            "No sources yet; `agentpass sources add <vault file>` registers one."
+                        );
+                    } else {
+                        let width = registry
+                            .sources()
+                            .iter()
+                            .map(|s| s.name.len())
+                            .max()
+                            .unwrap_or(0);
+                        for (s, row) in registry.sources().iter().zip(&rows) {
+                            let items = row["items"]
+                                .as_u64()
+                                .map_or("missing".to_owned(), |n| format!("{n} items"));
+                            println!(
+                                "{:width$}  {:5}  {:>9}  {}",
+                                s.name,
+                                s.kind.as_str(),
+                                items,
+                                s.path.display()
+                            );
+                        }
+                    }
+                }
+                SourcesCommand::Add { path, name } => {
+                    let path = vault::locate(Some(&path))?;
+                    Vault::load(&path)?;
+                    let s = registry
+                        .add(&path, name.as_deref())
+                        .map_err(|e| exit(EXIT_USAGE, format!("{e:#}")))?;
+                    eprintln!(
+                        "Source {} ({}) → {}",
+                        s.name,
+                        s.kind.as_str(),
+                        s.path.display()
+                    );
+                }
+                SourcesCommand::Remove { name } => {
+                    let s = registry
+                        .remove(&name)
+                        .map_err(|e| exit(EXIT_NOT_FOUND, format!("{e:#}")))?;
+                    eprintln!(
+                        "Forgot source {} (the file {} stays).",
+                        s.name,
+                        s.path.display()
+                    );
+                }
+            }
+            Ok(EXIT_OK)
+        }
         Command::List { json } => {
             let v = locate(vault_arg)?;
             if json {
@@ -1435,7 +1574,8 @@ fn run(cli: Cli) -> Result<i32> {
                             "refusing to print a secret to a terminal; pipe it into a command, use `agentpass run`, or pass --reveal",
                         ));
             }
-            let v = locate(vault_arg)?;
+            let source::Resolved { vault: v, key, .. } =
+                source::Registry::load()?.resolve(vault_arg, &key)?;
             secmem::harden_client();
             let client = Client::existing().ok_or_else(|| locked(&v))?;
             let field = match (field.as_deref(), totp) {
@@ -1477,25 +1617,29 @@ fn run(cli: Cli) -> Result<i32> {
             Ok(EXIT_OK)
         }
         Command::Run { env, command } => {
-            let v = locate(vault_arg)?;
+            let registry = source::Registry::load()?;
             let mut mappings = Vec::new();
             for spec in &env {
-                // `-e production/DB_PASSWORD` exports DB_PASSWORD.
+                // `-e kajo:production/DB_PASSWORD` exports DB_PASSWORD.
                 let (name, key) = spec
                     .split_once('=')
-                    .unwrap_or((spec.rsplit('/').next().unwrap_or(spec), spec));
+                    .unwrap_or((spec.rsplit(['/', ':']).next().unwrap_or(spec), spec));
                 if !valid_env_name(name) {
                     return Err(exit(
                         EXIT_USAGE,
                         format!("invalid environment variable name {name:?}; use NAME=KEY"),
                     ));
                 }
-                mappings.push((name.to_owned(), key.to_owned()));
+                mappings.push((name.to_owned(), registry.resolve(vault_arg, key)?));
             }
             let _ = secmem::deny_same_user_inspection();
-            let client = Client::existing().ok_or_else(|| locked(&v))?;
+            let client = match (Client::existing(), mappings.first()) {
+                (Some(c), _) => c,
+                (None, Some((_, r))) => return Err(locked(&r.vault)),
+                (None, None) => unreachable!("clap requires -e"),
+            };
             let mut values: Vec<(String, SecureBuf)> = Vec::new();
-            for (name, key) in mappings {
+            for (name, source::Resolved { vault: v, key, .. }) in mappings {
                 let value = client.get_secret(&v.path, &key)?;
                 if value.as_slice().contains(&0) {
                     bail!(

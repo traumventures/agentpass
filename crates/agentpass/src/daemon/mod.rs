@@ -135,8 +135,9 @@ pub struct Daemon {
     port: u16,
     last_activity: Mutex<Instant>,
     shutdown: tokio::sync::Notify,
-    /// File listing the vaults the daemon has worked with, offered on the
-    /// `/vault` page (`None` in tests).
+    /// Directory of the source registry (`~/.config/agentpass`): the vaults
+    /// the daemon has worked with join it and are offered on the `/vault`
+    /// page (`None` in tests).
     known: Option<PathBuf>,
 }
 
@@ -863,32 +864,27 @@ impl Daemon {
         })
     }
 
-    /// Adds a vault file to the list behind [`Daemon::known_vaults`].
+    /// Adds a vault file to the sources behind [`Daemon::known_vaults`].
     fn remember(&self, path: &Path) {
-        let Some(file) = &self.known else { return };
-        let path = path.display().to_string();
-        let mut list = read_known(file);
-        if list.contains(&path) {
-            return;
-        }
-        list.push(path);
-        if let Some(dir) = file.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Err(e) = std::fs::write(file, list.join("\n") + "\n") {
-            log!("could not note the vault in {}: {e}", file.display());
+        let Some(dir) = &self.known else { return };
+        let noted = crate::source::Registry::load_from(Some(dir.clone()))
+            .and_then(|mut r| r.remember(path));
+        if let Err(e) = noted {
+            log!("could not note the vault {}: {e:#}", path.display());
         }
     }
 
     /// Vaults with passkeys the daemon has started a flow for: what the
     /// `/vault` page offers (names and paths only).
     pub fn known_vaults(&self) -> Vec<proto::KnownVault> {
-        let Some(file) = &self.known else {
+        let Some(dir) = &self.known else {
             return vec![];
         };
-        read_known(file)
+        crate::source::Registry::load_from(Some(dir.clone()))
+            .map(|r| r.sources().to_vec())
+            .unwrap_or_default()
             .iter()
-            .filter_map(|p| Vault::load(Path::new(p)).ok())
+            .filter_map(|s| s.load().ok())
             .filter(|v| !v.file.passkeys.is_empty())
             .map(|v| proto::KnownVault {
                 name: v.name(),
@@ -1713,16 +1709,6 @@ fn load_vault(path: &Path) -> Result<Vault, Fail> {
     Vault::load(path).map_err(|e| Fail::new(ErrorCode::NotFound, format!("{e:#}")))
 }
 
-fn read_known(file: &Path) -> Vec<String> {
-    std::fs::read_to_string(file)
-        .unwrap_or_default()
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
-
 fn summary(v: &Vault) -> proto::VaultSummary {
     proto::VaultSummary {
         name: v.name(),
@@ -2040,7 +2026,7 @@ async fn serve() -> Result<()> {
         port,
         last_activity: Mutex::new(Instant::now()),
         shutdown: tokio::sync::Notify::new(),
-        known: dirs::config_dir().map(|d| d.join("agentpass").join("known-vaults")),
+        known: crate::source::default_dir(),
     });
     log!(
         "started (version {}), socket {}, web UI {}",

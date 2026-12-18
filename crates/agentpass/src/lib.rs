@@ -11,5 +11,6 @@ pub mod ipc;
 pub mod secmem;
 pub mod site;
 pub mod skill;
+pub mod source;
 pub mod totp;
 pub mod vault;

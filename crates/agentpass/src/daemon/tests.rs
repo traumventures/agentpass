@@ -790,7 +790,7 @@ fn edits_by_hand_wait_for_a_person_to_accept_them() {
 fn the_vault_page_shows_each_field_only_with_a_passkey() {
     let dir = tempfile::tempdir().unwrap();
     let mut d = daemon();
-    d.known = Some(dir.path().join("known-vaults"));
+    d.known = Some(dir.path().join("config"));
     let prf = [7u8; 32];
     let path = setup_vault(&d, dir.path(), &prf);
     let shown = path.display().to_string();

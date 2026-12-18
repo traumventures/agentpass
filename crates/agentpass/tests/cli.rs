@@ -748,3 +748,62 @@ fn sorts_a_proton_export_from_metadata_without_values() {
     sb.unlock(900);
     assert!(!sb.run(&["get", "Work/Hetzner"], None).status.success());
 }
+
+#[test]
+fn sources_are_reachable_by_address_from_anywhere() {
+    let mut sb = Sandbox::new();
+    sb.start_daemon();
+    sb.put("production/DB_PASSWORD", b"prod-pw", Some("postgres"));
+    let vault = sb.vault().display().to_string();
+    let out = sb.run(&["sources", "add", &vault, "--name", "team"], None);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    sb.unlock(900);
+
+    // A directory with no vault of its own.
+    let away = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        sb.cmd(args)
+            .env_remove("AGENTPASS_FILE")
+            .current_dir(away.path())
+            .output()
+            .unwrap()
+    };
+    let found = run(&["find", "postgres", "--json"]);
+    let found: serde_json::Value = serde_json::from_slice(&found.stdout).unwrap();
+    assert_eq!(found[0]["address"], "team:production/DB_PASSWORD");
+    assert_eq!(code(&run(&["find", "nothing-like-this"])), 4);
+
+    assert_eq!(
+        run(&["get", "team:production/DB_PASSWORD"]).stdout,
+        b"prod-pw"
+    );
+    // A bare key that exactly one source has.
+    assert_eq!(run(&["get", "production/DB_PASSWORD"]).stdout, b"prod-pw");
+    let out = run(&[
+        "run",
+        "-e",
+        "team:production/DB_PASSWORD",
+        "--",
+        "sh",
+        "-c",
+        "printf %s \"$DB_PASSWORD\"",
+    ]);
+    assert_eq!(
+        out.stdout,
+        b"prod-pw",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_ne!(code(&run(&["get", "nope:production/DB_PASSWORD"])), 0);
+
+    let listed = run(&["sources", "--json"]);
+    let listed: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(listed[0]["name"], "team");
+    assert_eq!(listed[0]["items"], 1);
+    assert!(run(&["sources", "rm", "team"]).status.success());
+    assert_ne!(code(&run(&["get", "team:production/DB_PASSWORD"])), 0);
+}

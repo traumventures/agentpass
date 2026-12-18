@@ -22,9 +22,12 @@ agentpass keeps secrets in a `*.agentpass.toml` vault (default `secrets.agentpas
 ## Reading secrets
 
 ```sh
-agentpass list                      # names (with folders) + descriptions; works while locked
+agentpass find stripe               # search every vault you can reach; prints source:key addresses
+agentpass list                      # names (with folders) + descriptions of the vault here; works while locked
 agentpass status                    # exit 0 = unlocked, 3 = locked
 ```
+
+Every vault you can reach is a **source** with a short name (`agentpass sources` lists them). Address an item anywhere as `source:key`, e.g. `agentpass get kajo:production/DB_URL`; no `cd` into the repository needed. A bare key uses the vault of the current directory, else the one source that has it.
 
 If the vault is locked (any command exits with code **3**), follow the browser-step pattern below with `agentpass unlock`. The page preselects 24 hours; the user can pick another duration (15 min to 72 hours), and the vault always locks again on its own.
 
@@ -36,7 +39,7 @@ agentpass run -e PGPASSWORD=production/DB_PASSWORD -- psql -h db -U app -c 'sele
 agentpass run -e NPM_TOKEN -- npm publish
 ```
 
-`run -e NAME=KEY` exports secret `KEY` as variable `NAME`; `-e production/DB_PASSWORD` exports `DB_PASSWORD`. `run` exits with the command's own exit code. When done, run `agentpass lock` unless the user wants it to stay unlocked.
+`run -e NAME=KEY` exports secret `KEY` as variable `NAME`; `-e production/DB_PASSWORD` (or `-e kajo:production/DB_PASSWORD`) exports `DB_PASSWORD`. `run` exits with the command's own exit code. When done, run `agentpass lock` unless the user wants it to stay unlocked.
 
 ## Asking for a new secret
 
@@ -127,7 +130,7 @@ When the user wants to move only some rows of another password manager's CSV exp
 
 Secret names may contain folders: `production/DB_PASSWORD`, `testing/DB_PASSWORD`. Choose the folder matching the environment the user asked for.
 
-agentpass uses the `*.agentpass.toml` in the current directory (or the nearest parent that has one). If a directory has several, commands exit with code **2** and list them; then add `--file <path>` (relative to the current directory) to every command. If it's unclear which vault the task needs, ask the user.
+agentpass uses the `*.agentpass.toml` in the current directory (or the nearest parent that has one). If a directory has several, commands exit with code **2** and list them; then add `--file <path>` (relative to the current directory) to every command. For a vault elsewhere use its address (`source:key`, from `agentpass find`); `agentpass sources add <vault file> --name <name>` registers one that is missing. If it's unclear which vault the task needs, ask the user.
 
 ## Exit codes
 
