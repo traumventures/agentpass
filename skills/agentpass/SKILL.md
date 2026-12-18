@@ -100,7 +100,7 @@ agentpass mandates            # what still holds: id, card, site, payments left,
 agentpass revoke <ID>         # end one early
 ```
 
-`mandate` blocks until the user confirms, so tell the user the exact command (with site, maximum, number of payments, validity and purpose) and let them run it. While it holds, the browser fills the card into checkout pages of that site (and its subdomains) only, and each payment uses one of its `--uses`; another site gets nothing. Keep to the `--max` and the purpose yourself: check the total on the final page before you submit, and stop and ask the user if it is higher or the cart differs. A mandate ends when it runs out, is revoked, or the vault locks.
+`mandate` blocks until the user confirms, so in Werk ask with `werk(action="payment.mandate", input={card, site, max, purpose})` (a card in the issue's thread opens the confirmation on the user's Mac); elsewhere tell the user the exact command (with site, maximum, number of payments, validity and purpose) and let them run it. While it holds, the browser fills the card into checkout pages of that site (and its subdomains) only, and each payment uses one of its `--uses`; another site gets nothing. Keep to the `--max` and the purpose yourself: check the total on the final page before you submit, and stop and ask the user if it is higher or the cart differs. A mandate ends when it runs out, is revoked, or the vault locks.
 
 ## Renaming, moving and deleting
 

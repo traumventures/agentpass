@@ -282,6 +282,11 @@ enum Command {
         /// What it is for, shown when confirming and in `mandates`.
         #[arg(long)]
         purpose: Option<String>,
+        /// Print the link and the flow id and return at once (for a bridge
+        /// that brings the page to the person's Mac); `agentpass wait FLOW`
+        /// blocks until it is confirmed, the flow id is the mandate id.
+        #[arg(long)]
+        no_wait: bool,
     },
     /// The mandates that still hold (metadata only).
     Mandates {
@@ -1753,24 +1758,34 @@ fn run(cli: Cli) -> Result<i32> {
             uses,
             valid,
             purpose,
+            no_wait,
         } => {
             let source::Resolved { vault: v, key, .. } =
                 source::Registry::load()?.resolve(vault_arg, &card)?;
             let valid = parse_duration(&valid).map_err(|e| exit(EXIT_USAGE, format!("{e:#}")))?;
             let client = Client::connect_or_spawn()?;
-            let id = confirm_in_browser(
-                &client,
-                &v,
-                ConfirmAction::Mandate {
-                    key,
-                    site,
-                    max_amount: max,
-                    uses,
-                    valid_secs: valid.as_secs(),
-                    purpose,
-                },
-                "confirm the payment mandate",
-            )?;
+            let action = ConfirmAction::Mandate {
+                key,
+                site,
+                max_amount: max,
+                uses,
+                valid_secs: valid.as_secs(),
+                purpose,
+            };
+            if no_wait {
+                let resp = client.request(&Request::Confirm {
+                    vault_path: v.path.clone(),
+                    action,
+                })?;
+                let browser = BrowserArgs {
+                    open: false,
+                    wait: false,
+                    timeout: "15m".to_owned(),
+                };
+                browser_flow(&client, resp, &browser, "confirm the payment mandate")?;
+                return Ok(EXIT_OK);
+            }
+            let id = confirm_in_browser(&client, &v, action, "confirm the payment mandate")?;
             println!("{id}");
             Ok(EXIT_OK)
         }
