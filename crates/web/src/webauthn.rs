@@ -7,7 +7,7 @@ use wasm_bindgen::prelude::*;
 #[wasm_bindgen(module = "/js/webauthn.js")]
 extern "C" {
     #[wasm_bindgen(catch, js_name = registerPasskey)]
-    async fn register_passkey(opts: String) -> Result<JsValue, JsValue>;
+    async fn register_passkey(opts: String, kind: &str) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch, js_name = evaluatePrf)]
     async fn evaluate_prf(opts: String) -> Result<JsValue, JsValue>;
 }
@@ -48,9 +48,22 @@ fn parse(v: JsValue) -> Result<PrfResult, String> {
     serde_json::from_str(&s).map_err(|e| e.to_string())
 }
 
-pub async fn register(info: &RegisterInfo) -> Result<PrfResult, String> {
+/// What the person wants to register; only steers the browser's prompt.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Authenticator {
+    /// A roaming FIDO2 key over USB or NFC (YubiKey, SoloKey, …).
+    SecurityKey,
+    /// Whatever the browser offers: iCloud Keychain, a password manager, a phone.
+    Passkey,
+}
+
+pub async fn register(info: &RegisterInfo, kind: Authenticator) -> Result<PrfResult, String> {
     let opts = serde_json::to_string(info).map_err(|e| e.to_string())?;
-    parse(register_passkey(opts).await.map_err(explain)?)
+    let kind = match kind {
+        Authenticator::SecurityKey => "security-key",
+        Authenticator::Passkey => "passkey",
+    };
+    parse(register_passkey(opts, kind).await.map_err(explain)?)
 }
 
 /// Passkey assertion with PRF; `info` needs `rp_id`, `challenge` and

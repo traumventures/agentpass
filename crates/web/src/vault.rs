@@ -106,8 +106,24 @@ fn on_site(site: Option<&str>, s: &SecretSummary) -> bool {
     }
 }
 
-fn icon(name: &str) -> Html {
+pub(crate) fn icon(name: &str) -> Html {
     let paths = match name {
+        "key" => html! { <>
+            <rect x="7" y="2" width="10" height="13" rx="2.5" />
+            <path d="M10 15v5a2 2 0 0 0 4 0v-5" />
+            <path d="M10 6h4" />
+        </> },
+        "fingerprint" => html! { <>
+            <path d="M12 11v3a8 8 0 0 1-1.5 4.7" />
+            <path d="M8.5 9.5A3.5 3.5 0 0 1 15.5 11v1.5a12 12 0 0 1-.8 4.4" />
+            <path d="M5.5 15.5A10 10 0 0 0 6 12V11a6 6 0 0 1 10.2-4.3" />
+            <path d="M18.6 9.5c.3.5.4 1 .4 1.5v1a16 16 0 0 1-.6 4.5" />
+            <path d="M3.5 9.5a9 9 0 0 1 3-4.6A8.9 8.9 0 0 1 12 3" />
+        </> },
+        "lock" => html! { <>
+            <rect x="4.5" y="10.5" width="15" height="10" rx="2.5" />
+            <path d="M8 10.5V7.5a4 4 0 0 1 8 0v3" />
+        </> },
         "eye" => html! { <>
             <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z" />
             <circle cx="12" cy="12" r="3" />
