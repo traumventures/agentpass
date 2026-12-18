@@ -1169,10 +1169,14 @@ impl Daemon {
             .iter()
             .filter_map(|s| s.load().ok())
             .filter(|v| !v.file.passkeys.is_empty())
-            .map(|v| proto::KnownVault {
-                name: v.name(),
-                path: v.path.display().to_string(),
-                secret_count: v.file.secrets.len(),
+            .map(|v| {
+                let summary = summary(&v);
+                proto::KnownVault {
+                    name: summary.name,
+                    path: summary.path,
+                    secret_count: summary.secret_count,
+                    secrets: summary.secrets,
+                }
             })
             .collect()
     }

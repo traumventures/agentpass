@@ -848,6 +848,11 @@ fn the_vault_page_shows_each_field_only_with_a_passkey() {
         )
         .unwrap();
     let item = &result.vault.secrets[0];
+    // The list of all sources shows the new login from its metadata, without a value.
+    let listed = &d.known_vaults()[0].secrets;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].username.as_deref(), Some("leo"));
+    assert_eq!(listed[0].agents.as_deref(), Some("use"));
     assert_eq!(item.kind.as_deref(), Some("login"));
     assert_eq!(item.username.as_deref(), Some("leo"));
     assert_eq!(item.fields, vec!["password", "totp"]);

@@ -164,19 +164,16 @@ button.primary.small { width: auto; padding: .5rem 1.2rem; font-size: .85rem; }
 /* ---- /vault: password manager ---- */
 main.vault-main { max-width: 64rem; justify-content: flex-start; }
 .vault-main input:focus, .vault-main textarea:focus { box-shadow: none; border-color: var(--line); }
-.vault-list { display: grid; gap: .4rem; margin-bottom: 1rem; }
-.vault-pick {
-  display: grid; grid-template-columns: 1fr auto; gap: .1rem 1rem; text-align: left; cursor: pointer;
-  background: var(--soft); border: 1px solid var(--line); border-radius: 9px; padding: .7rem .9rem; color: var(--text);
-  font: .9rem var(--sans);
-}
-.vault-pick:hover { border-color: var(--line-strong); background: var(--raised); }
-.vault-pick code { grid-column: 1 / -1; font-size: .74rem; color: var(--faint); }
 .vault-app { display: grid; grid-template-columns: 17rem 1fr; gap: 1.4rem; min-height: 28rem; }
 @media (max-width: 44rem) { .vault-app { grid-template-columns: 1fr; } }
 .vault-side { display: flex; flex-direction: column; gap: .6rem; min-width: 0; border-right: 1px solid var(--line); padding-right: 1.2rem; }
 .vault-head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
-.vault-head strong { font: 500 .9rem var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vault-back {
+  background: transparent; border: 0; color: var(--muted); cursor: pointer; font: 1.1rem var(--sans); padding: 0 .3rem;
+  border-radius: 6px;
+}
+.vault-back:hover { background: var(--soft); color: var(--text); }
+.vault-head strong { flex: 1; font: 500 .9rem var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 input.vault-search, input[type=search] {
   width: 100%; font: .85rem var(--mono); color: var(--text); background: var(--soft);
   border: 1px solid var(--line); border-radius: 8px; padding: .45rem .65rem;
