@@ -106,6 +106,67 @@ fn on_site(site: Option<&str>, s: &SecretSummary) -> bool {
     }
 }
 
+/// How the page names a vault: its source name, which stays unique where
+/// vault names repeat across copies.
+fn vault_label(v: &KnownVault) -> &str {
+    if v.source.is_empty() {
+        &v.name
+    } else {
+        &v.source
+    }
+}
+
+/// The vault a new login most likely belongs in, and why: the one that has
+/// this user's login for the site, else one with other logins for the site,
+/// else the one saved to last, else the first. A person with a private and a
+/// company vault thereby sees the right one preselected for sites they use
+/// in only one of them.
+fn suggest_vault(
+    list: &[KnownVault],
+    site: Option<&str>,
+    user: Option<&str>,
+    last: Option<&str>,
+) -> (usize, Option<&'static str>) {
+    let here = |v: &KnownVault| v.secrets.iter().filter(|s| on_site(site, s)).count();
+    let same_user = |v: &KnownVault| {
+        user.is_some()
+            && v.secrets
+                .iter()
+                .any(|s| on_site(site, s) && s.username.as_deref() == user)
+    };
+    if let Some(i) = list.iter().position(same_user) {
+        return (i, Some("This login is saved here already."));
+    }
+    let most = list
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| here(v) > 0)
+        .max_by_key(|(i, v)| (here(v), std::cmp::Reverse(*i)));
+    if let Some((i, _)) = most {
+        return (i, Some("Has other logins for this site."));
+    }
+    if let Some(i) = last.and_then(|p| list.iter().position(|v| v.path == p)) {
+        return (i, Some("Where you saved last."));
+    }
+    (0, None)
+}
+
+const LAST_VAULT: &str = "agentpass.save-vault";
+
+fn last_vault() -> Option<String> {
+    web_sys::window()?
+        .local_storage()
+        .ok()??
+        .get_item(LAST_VAULT)
+        .ok()?
+}
+
+fn remember_vault(path: &str) {
+    if let Some(Ok(Some(store))) = web_sys::window().map(|w| w.local_storage()) {
+        let _ = store.set_item(LAST_VAULT, path);
+    }
+}
+
 pub(crate) fn icon(name: &str) -> Html {
     let paths = match name {
         "key" => html! { <>
@@ -292,6 +353,10 @@ pub fn vault_page(props: &VaultPageProps) -> Html {
     let error = use_state(|| None::<String>);
     // The item picked in the list of all sources, selected once its vault is open.
     let want = use_state(|| None::<String>);
+    // The vault picked as save target (its label), shown again once it is open.
+    let target = use_state(|| None::<String>);
+    // Save offer: the person asked for the list of all items instead.
+    let browse = use_state(|| false);
 
     let load = {
         let stage = stage.clone();
@@ -335,8 +400,14 @@ pub fn vault_page(props: &VaultPageProps) -> Html {
         Stage::Pick(list) => {
             let open = {
                 let (load, error, want) = (load.clone(), error.clone(), want.clone());
+                let (target, list) = (target.clone(), list.clone());
                 Callback::from(move |(path, key): (String, Option<String>)| {
                     let (load, error, want) = (load.clone(), error.clone(), want.clone());
+                    target.set(
+                        list.iter()
+                            .find(|v| v.path == path)
+                            .map(|v| vault_label(v).to_owned()),
+                    );
                     wasm_bindgen_futures::spawn_local(async move {
                         match api::open_vault(&path).await {
                             Ok(token) => {
@@ -354,6 +425,9 @@ pub fn vault_page(props: &VaultPageProps) -> Html {
                     if list.is_empty() {
                         <h1>{ "Vaults" }</h1>
                         <p class="muted">{ "No vault yet. Create one with " }<code>{ "agentpass setup" }</code>{ "." }</p>
+                    } else if props.popup.save && !*browse {
+                        <SaveTarget list={list.clone()} popup={props.popup.clone()} {open}
+                            browse={ { let browse = browse.clone(); Callback::from(move |_| browse.set(true)) } } />
                     } else {
                         <AllItems list={list.clone()} popup={props.popup.clone()} {open} />
                     }
@@ -398,7 +472,7 @@ pub fn vault_page(props: &VaultPageProps) -> Html {
             };
             html! {
                 <>
-                    <h1>{ &info.vault.name }</h1>
+                    <h1>{ target.as_deref().unwrap_or(&info.vault.name) }</h1>
                     <p>{ "Confirm with your passkey to open the vault. Each value you show or copy asks for the passkey again." }</p>
                     if let Some(e) = &*error { <p class="error" role="alert">{ e }</p> }
                     <button class="primary" {onclick} disabled={*busy}>
@@ -409,7 +483,8 @@ pub fn vault_page(props: &VaultPageProps) -> Html {
             }
         }
         Stage::Open(info, token) => html! {
-            <VaultView info={(**info).clone()} token={token.clone()} popup={props.popup.clone()} want={(*want).clone()} />
+            <VaultView info={(**info).clone()} token={token.clone()} popup={props.popup.clone()} want={(*want).clone()}
+                label={(*target).clone()} />
         },
     }
 }
@@ -420,6 +495,89 @@ fn all_sources() {
     let Some(w) = web_sys::window() else { return };
     let search = w.location().search().unwrap_or_default();
     let _ = w.location().replace(&format!("/vault{search}"));
+}
+
+#[derive(Properties, PartialEq)]
+struct SaveTargetProps {
+    list: Vec<KnownVault>,
+    popup: Popup,
+    open: Callback<(String, Option<String>)>,
+    browse: Callback<()>,
+}
+
+/// The save offer's first step: which vault the new login goes into, a
+/// dropdown of every source with the likeliest preselected. Continuing opens
+/// that vault, which asks for the passkey.
+#[function_component(SaveTarget)]
+fn save_target(p: &SaveTargetProps) -> Html {
+    let (first, why) = use_memo((p.list.clone(), p.popup.clone()), |(list, popup)| {
+        suggest_vault(
+            list,
+            popup.site.as_deref(),
+            popup.user.as_deref(),
+            last_vault().as_deref(),
+        )
+    })
+    .as_ref()
+    .to_owned();
+    let chosen = use_state(|| {
+        p.list
+            .get(first)
+            .map(|v| v.path.clone())
+            .unwrap_or_default()
+    });
+    let onchange = {
+        let chosen = chosen.clone();
+        Callback::from(move |e: Event| {
+            if let Some(s) = e.target_dyn_into::<web_sys::HtmlSelectElement>() {
+                chosen.set(s.value());
+            }
+        })
+    };
+    let onsubmit = {
+        let (open, chosen) = (p.open.clone(), chosen.clone());
+        Callback::from(move |e: SubmitEvent| {
+            e.prevent_default();
+            remember_vault(&chosen);
+            open.emit(((*chosen).clone(), None));
+        })
+    };
+    let options = p.list.iter().map(|v| {
+        html! {
+            <option value={v.path.clone()} selected={v.path == *chosen}>
+                { format!("{} · {}, {} items", vault_label(v), v.kind, v.secret_count) }
+            </option>
+        }
+    });
+    let several = p.list.len() > 1;
+    let picked = p.list.iter().find(|v| v.path == *chosen);
+    html! {
+        <form class="vault-form save-target" {onsubmit}>
+            <h2>{ "Save login" }</h2>
+            <p class="hint muted">
+                { match p.popup.user.as_deref() {
+                    Some(u) => format!("{u} on {}", p.popup.site.as_deref().unwrap_or_default()),
+                    None => p.popup.site.clone().unwrap_or_default(),
+                } }
+            </p>
+            <label class="field">
+                <span>{ "Vault" }</span>
+                if several {
+                    <select {onchange} aria-label="Vault to save into">{ for options }</select>
+                } else if let Some(v) = picked {
+                    <strong>{ vault_label(v) }</strong>
+                }
+            </label>
+            if several {
+                if let Some(why) = why { <p class="hint muted">{ why }</p> }
+            }
+            <div class="actions">
+                <button type="submit" class="primary small">{ "Continue" }</button>
+                <button type="button" class="btn ghost" onclick={p.browse.reform(|_| ())}>{ "Show all items" }</button>
+            </div>
+            <p class="hint muted">{ "The vault asks for your passkey next; the password is entered there." }</p>
+        </form>
+    }
 }
 
 #[derive(Properties, PartialEq)]
@@ -552,6 +710,9 @@ struct ViewProps {
     /// The item to show first (picked in the list of all sources).
     #[prop_or_default]
     want: Option<String>,
+    /// The source's name when the vault was picked from the list (a vault's own name can repeat).
+    #[prop_or_default]
+    label: Option<String>,
 }
 
 #[function_component(VaultView)]
@@ -786,6 +947,7 @@ fn vault_view(props: &ViewProps) -> Html {
             };
             html! {
                 <ItemForm existing={None::<SecretSummary>} draft={(*draft).clone()} {taken}
+                    vault={props.label.clone().unwrap_or_else(|| vault.name.clone())}
                     on_save={save.clone()} {on_cancel} />
             }
         }
@@ -959,6 +1121,9 @@ struct FormProps {
     /// Keys a new item may not take: saving one would change that item.
     #[prop_or_default]
     taken: Vec<String>,
+    /// The vault a new item goes into, named in the save offer.
+    #[prop_or_default]
+    vault: String,
     on_save: Callback<(Vec<EditOp>, Sel)>,
     on_cancel: Callback<()>,
 }
@@ -1167,6 +1332,10 @@ fn item_form(p: &FormProps) -> Html {
         <form class="vault-form" {onsubmit}>
             <h2>{ if from_offer { "Save login" } else if is_new { "New item" } else { "Edit item" } }</h2>
             if from_offer {
+                <p class="hint muted">
+                    { "Saves to " }<strong>{ &p.vault }</strong>{ ". " }
+                    <button type="button" class="btn ghost" onclick={Callback::from(|_: MouseEvent| all_sources())}>{ "Change vault" }</button>
+                </p>
                 <p class="hint muted">{ "Enter the password you just signed in with. This page hands it straight to agentpass." }</p>
             }
             <div class="chips">{ for kinds }</div>
@@ -1205,5 +1374,69 @@ fn item_form(p: &FormProps) -> Html {
             </div>
             <p class="hint muted">{ "Name, URL, username, description and labels are stored in plain text; all fields above are encrypted." }</p>
         </form>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn secret(url: &str, user: &str) -> SecretSummary {
+        SecretSummary {
+            key: format!("{url}-{user}"),
+            url: Some(url.into()),
+            username: Some(user.into()),
+            ..SecretSummary::default()
+        }
+    }
+
+    fn vault(source: &str, secrets: Vec<SecretSummary>) -> KnownVault {
+        KnownVault {
+            name: "Traum Ventures".into(),
+            source: source.into(),
+            kind: "git".into(),
+            path: format!("/v/{source}.toml"),
+            secret_count: secrets.len(),
+            secrets,
+        }
+    }
+
+    #[test]
+    fn suggests_the_vault_with_this_login_then_the_site_then_the_last_then_the_first() {
+        let list = vec![
+            vault("private", vec![secret("https://shop.de", "me")]),
+            vault(
+                "company",
+                vec![
+                    secret("https://login.shop.de", "boss"),
+                    secret("https://shop.de", "ops"),
+                ],
+            ),
+        ];
+        let site = Some("shop.de");
+        // Both have the site; the user decides: private has `me`.
+        assert_eq!(suggest_vault(&list, site, Some("me"), None).0, 0);
+        // A user nobody has: the vault with more logins for the site.
+        let (i, why) = suggest_vault(&list, site, Some("new"), None);
+        assert_eq!((i, why), (1, Some("Has other logins for this site.")));
+        // A site nobody has: where the last save went, else the first.
+        let (i, why) = suggest_vault(&list, Some("other.de"), None, Some("/v/company.toml"));
+        assert_eq!((i, why), (1, Some("Where you saved last.")));
+        assert_eq!(
+            suggest_vault(&list, Some("other.de"), None, None),
+            (0, None)
+        );
+        assert_eq!(
+            suggest_vault(&list, Some("other.de"), None, Some("/gone")),
+            (0, None)
+        );
+    }
+
+    #[test]
+    fn labels_by_source_where_vault_names_repeat() {
+        assert_eq!(vault_label(&vault("kajo", vec![])), "kajo");
+        let mut v = vault("", vec![]);
+        v.name = "old".into();
+        assert_eq!(vault_label(&v), "old");
     }
 }

@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { sandbox, virtualAuthenticator } from "./helpers.js";
 
 const EXIT_LOCKED = 3;
@@ -497,7 +498,9 @@ test("vault popup save offer: a new login for the site, password typed in the po
 
     const site = encodeURIComponent("https://www.github.com/session?return_to=x");
     await page.goto(`${origin}/vault?popup&save&site=${site}&user=octo%40example.org`);
-    await page.getByRole("button", { name: /e2e/ }).click();
+    // One vault: the target step names it, no dropdown.
+    await expect(page.getByRole("heading", { name: "Save login" })).toBeVisible();
+    await page.getByRole("button", { name: "Continue" }).click();
     await page.getByRole("button", { name: "Open with passkey" }).click();
 
     await expect(page.getByRole("heading", { name: "Save login" })).toBeVisible();
@@ -526,10 +529,68 @@ test("vault popup save offer: a new login for the site, password typed in the po
     // A fresh popup (as Werk Desktop opens it), not a reload of this one.
     await page.goto("about:blank");
     await page.goto(`${origin}/vault?popup&save&site=${site}&user=octo%40example.org`);
-    await page.getByRole("button", { name: /e2e/ }).click();
+    // One vault: the target step names it, no dropdown.
+    await expect(page.getByRole("heading", { name: "Save login" })).toBeVisible();
+    await page.getByRole("button", { name: "Continue" }).click();
     await page.getByRole("button", { name: "Open with passkey" }).click();
     await expect(page.getByRole("heading", { name: "web/github" })).toBeVisible();
     await expect(page.getByText("This login is saved already.")).toBeVisible();
+  } finally {
+    await ap.cleanup();
+  }
+});
+
+test("vault popup save offer: a dropdown of every vault, the one with the site preselected", async ({ page }) => {
+  const ap = await sandbox();
+  try {
+    await virtualAuthenticator(page);
+    await setupVault(page, ap);
+    const second = join(ap.dir, "company.agentpass.toml");
+    const setup = ap.start(["--file", second, "setup", "--name", "Company", "--wait"]);
+    await page.goto(await setup.url);
+    await page.getByLabel("Label").fill("Second key");
+    await page.getByRole("button", { name: "Create vault with security key" }).click();
+    await expect(page.getByRole("heading", { name: "All set" })).toBeVisible();
+    expect((await setup.done).code).toBe(0);
+    const origin = `http://localhost:${ap.port}`;
+
+    // The company vault has a login for the shop: the offer preselects it.
+    await page.goto(`${origin}/vault`);
+    await page.getByRole("button", { name: /Company/ }).first().click();
+    await page.getByRole("button", { name: "Open with passkey" }).click();
+    await page.getByRole("button", { name: "New" }).click();
+    await vaultField(page, "Name").fill("web/shop");
+    await vaultField(page, "URL").fill("https://shop.example.org");
+    await vaultField(page, "Username").fill("boss");
+    await vaultField(page, "Password").fill("company-secret");
+    await page.getByRole("button", { name: "Save" }).click();
+    await expect(page.getByRole("heading", { name: "web/shop" })).toBeVisible();
+
+    const site = encodeURIComponent("https://shop.example.org/login");
+    await page.goto("about:blank");
+    await page.goto(`${origin}/vault?popup&save&site=${site}&user=octo%40example.org`);
+    const select = page.getByLabel("Vault to save into");
+    await expect(select.locator("option")).toHaveCount(2);
+    await expect(select.locator("option:checked")).toContainText("1 items");
+    await expect(page.getByText("Has other logins for this site.")).toBeVisible();
+    const chosen = (await select.locator("option:checked").textContent()).split(" · ")[0];
+
+    // Another vault can be picked; the form then says where it saves.
+    const other = select.locator("option:not(:checked)");
+    const otherName = (await other.textContent()).split(" · ")[0];
+    await select.selectOption({ index: (await other.evaluate((o) => o.index)) });
+    await page.getByRole("button", { name: "Continue" }).click();
+    await page.getByRole("button", { name: "Open with passkey" }).click();
+    await expect(page.getByRole("heading", { name: "Save login" })).toBeVisible();
+    await expect(page.getByText(`Saves to ${otherName}.`)).toBeVisible();
+    expect(otherName).not.toBe(chosen);
+
+    // The last choice is remembered for a site no vault has.
+    await page.goto("about:blank");
+    const unknown = encodeURIComponent("https://nowhere.example.net/");
+    await page.goto(`${origin}/vault?popup&save&site=${unknown}`);
+    await expect(page.getByLabel("Vault to save into").locator("option:checked")).toContainText(otherName);
+    await expect(page.getByText("Where you saved last.")).toBeVisible();
   } finally {
     await ap.cleanup();
   }

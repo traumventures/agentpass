@@ -1278,12 +1278,14 @@ impl Daemon {
             .map(|r| r.sources().to_vec())
             .unwrap_or_default()
             .iter()
-            .filter_map(|s| s.load().ok())
-            .filter(|v| !v.file.passkeys.is_empty())
-            .map(|v| {
+            .filter_map(|s| Some((s, s.load().ok()?)))
+            .filter(|(_, v)| !v.file.passkeys.is_empty())
+            .map(|(s, v)| {
                 let summary = summary(&v);
                 proto::KnownVault {
                     name: summary.name,
+                    source: s.name.clone(),
+                    kind: s.kind.as_str().to_owned(),
                     path: summary.path,
                     secret_count: summary.secret_count,
                     secrets: summary.secrets,
