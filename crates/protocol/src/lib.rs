@@ -209,6 +209,13 @@ impl std::fmt::Debug for RevealResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KnownVault {
     pub name: String,
+    /// The source's short name (`kajo`, `werk-traum-ventures`): what the
+    /// page offers as a save target, since vault names repeat across copies.
+    #[serde(default)]
+    pub source: String,
+    /// How the vault travels: `git` or `local`.
+    #[serde(default)]
+    pub kind: String,
     pub path: String,
     pub secret_count: usize,
     /// The items' plain-text metadata, so the page can list every source's
