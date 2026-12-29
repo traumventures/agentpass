@@ -66,6 +66,10 @@ pub struct EditInfo {
     pub rp_id: String,
     pub challenge: String,
     pub passkeys: Vec<PasskeyDescriptor>,
+    /// A passkey already opened this session: a reload or going back leads
+    /// straight into the vault.
+    #[serde(default)]
+    pub open: bool,
 }
 
 /// A secret the agent wants the user to provide. Every field is a

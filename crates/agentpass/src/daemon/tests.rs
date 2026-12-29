@@ -790,6 +790,52 @@ fn edits_by_hand_wait_for_a_person_to_accept_them() {
 }
 
 #[test]
+fn an_open_vault_page_opens_again_after_a_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = daemon();
+    d.known = Some(dir.path().join("config"));
+    let prf = [7u8; 32];
+    let path = setup_vault(&d, dir.path(), &prf);
+    let token = d.open_vault(&path.display().to_string()).unwrap();
+    let is_open = || match d.flow_info(&token).unwrap() {
+        proto::FlowInfo::Edit(info) => info.open,
+        other => panic!("not an editor: {other:?}"),
+    };
+    let auth = |prf: &[u8; 32]| {
+        d.complete_flow(
+            &token,
+            FlowCompletion::EditAuth {
+                credential_id: CRED.into(),
+                prf_output: crypto::b64url(prf),
+            },
+        )
+    };
+    let add = |key: &str| {
+        d.apply_edit(
+            &token,
+            vec![proto::EditOp::Field {
+                key: key.into(),
+                field: "password".into(),
+                value: Some("v".into()),
+            }],
+        )
+    };
+
+    assert!(!is_open());
+    assert!(auth(&[8u8; 32]).is_err());
+    assert!(!is_open(), "a wrong passkey opens nothing");
+    auth(&prf).unwrap();
+    assert!(is_open());
+    add("web/a").unwrap();
+
+    // A page that still shows the passkey button does not dead-end.
+    auth(&prf).unwrap();
+    assert!(auth(&[8u8; 32]).is_err());
+    assert!(is_open(), "a wrong passkey does not close it either");
+    add("web/b").unwrap();
+}
+
+#[test]
 fn the_vault_page_shows_each_field_only_with_a_passkey() {
     let dir = tempfile::tempdir().unwrap();
     let mut d = daemon();

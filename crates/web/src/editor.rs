@@ -216,7 +216,7 @@ pub struct EditorProps {
 
 #[function_component(Editor)]
 pub fn editor(props: &EditorProps) -> Html {
-    let authed = use_state(|| false);
+    let authed = use_state(|| props.info.open);
     let vault = use_state(|| props.info.vault.clone());
     let entries = use_state(|| entries_from(&props.info.vault.secrets));
     let extra = use_state(Vec::<String>::new);

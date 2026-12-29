@@ -1204,13 +1204,14 @@ impl Daemon {
                     suggested_duration_secs: *suggest_secs,
                 })
             }
-            FlowKind::Edit { .. } => {
+            FlowKind::Edit { key, .. } => {
                 let v = load_vault(&flow.vault_path)?;
                 proto::FlowInfo::Edit(proto::EditInfo {
                     vault: summary(&v),
                     rp_id,
                     challenge,
                     passkeys: passkey_descriptors(&v),
+                    open: key.is_some(),
                 })
             }
             FlowKind::Request {
@@ -1625,18 +1626,12 @@ fn passkey_descriptors(v: &Vault) -> Vec<proto::PasskeyDescriptor> {
 }
 
 /// Checks a passkey for an editor session and keeps the vault key in the
-/// session (not in the unlocked set: agents gain nothing).
+/// session (not in the unlocked set: agents gain nothing). A session that is
+/// already open accepts it again: a page loaded before may still ask.
 fn edit_auth(st: &mut State, token: &str, credential_id: &str, prf: &[u8]) -> Result<Step, Fail> {
     let flow = &st.flows[token];
-    let FlowKind::Edit {
-        vault_id,
-        key: None,
-        ..
-    } = &flow.kind
-    else {
-        return Err(Fail::invalid(
-            "this link is not an editor, or it is already open",
-        ));
+    let FlowKind::Edit { vault_id, .. } = &flow.kind else {
+        return Err(Fail::invalid("this link is not an editor"));
     };
     let v = load_vault(&flow.vault_path)?;
     if v.id() != vault_id {

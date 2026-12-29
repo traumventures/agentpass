@@ -421,6 +421,40 @@ test("vault page: open with passkey, add items, show and copy, confirm a closed 
   }
 });
 
+test("vault page: a reload and going back lead into the open vault", async ({ page }) => {
+  const ap = await sandbox();
+  try {
+    await virtualAuthenticator(page);
+    await setupVault(page, ap);
+    const origin = `http://localhost:${ap.port}`;
+    const locked = page.getByRole("button", { name: "Open with passkey" });
+    const add = page.getByRole("button", { name: "New" });
+
+    await page.goto(`${origin}/vault`);
+    await page.getByRole("button", { name: /e2e/ }).click();
+    await locked.click();
+    await expect(add).toBeVisible();
+
+    await page.reload();
+    await expect(add).toBeVisible();
+    await expect(locked).toHaveCount(0);
+
+    await page.goto("about:blank");
+    await page.goBack();
+    await expect(add).toBeVisible();
+    await expect(locked).toHaveCount(0);
+
+    // It is the open session, not just its picture: saving works.
+    await add.click();
+    await vaultField(page, "Name").fill("web/again");
+    await vaultField(page, "Password").fill("again-pass");
+    await page.getByRole("button", { name: "Save" }).click();
+    await expect(page.getByRole("heading", { name: "web/again" })).toBeVisible();
+  } finally {
+    await ap.cleanup();
+  }
+});
+
 test("vault popup: items for the current site first, show and copy behind the passkey", async ({ page }) => {
   const ap = await sandbox();
   try {
