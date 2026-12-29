@@ -364,6 +364,9 @@ pub fn vault_page(props: &VaultPageProps) -> Html {
             let stage = stage.clone();
             wasm_bindgen_futures::spawn_local(async move {
                 match api::flow_info(&token).await {
+                    Ok(FlowInfo::Edit(info)) if info.open => {
+                        stage.set(Stage::Open(Box::new(info), token))
+                    }
                     Ok(FlowInfo::Edit(info)) => stage.set(Stage::Locked(Box::new(info), token)),
                     Ok(_) => stage.set(Stage::Fatal("This link is not a vault link.".into())),
                     Err(_) => stage.set(match api::vaults().await {
