@@ -1269,6 +1269,147 @@ fn fill_items_reach_only_their_site_and_narrowing_needs_no_passkey() {
     assert!(get_at(&d, &path, "github", "password", "https://github.com/login").is_err());
 }
 
+/// Logins imported closed to agents, one with the address it had years ago.
+fn closed_logins(path: &Path) {
+    let mut v = Vault::load(path).unwrap();
+    for (key, url) in [
+        ("forum", Some("https://forum.example")),
+        ("mail", Some("https://old-mail.example")),
+        ("note", None),
+    ] {
+        v.set_meta(
+            key,
+            vault::ItemMeta {
+                kind: Some(vault::ItemType::Login),
+                url: url.map(Into::into),
+                agents: Some(vault::AgentAccess::None),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        v.set_field(key, "password", key.as_bytes()).unwrap();
+    }
+    v.save().unwrap();
+}
+
+fn set_access(items: &[(&str, Option<&str>)], access: vault::AgentAccess) -> ConfirmAction {
+    ConfirmAction::SetAccess {
+        items: items
+            .iter()
+            .map(|(key, url)| ipc::AccessChange {
+                key: (*key).into(),
+                url: url.map(Into::into),
+            })
+            .collect(),
+        access,
+    }
+}
+
+#[test]
+fn one_passkey_opens_many_logins_and_corrects_a_site() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = daemon();
+    let prf = [42u8; 32];
+    let path = setup_vault(&d, dir.path(), &prf);
+    closed_logins(&path);
+    unlock(&d, &path, &prf, 900).unwrap();
+    let forum = "https://forum.example/login";
+    let mail = "https://new-mail.example/";
+    assert!(get_at(&d, &path, "forum", "password", forum).is_err());
+
+    let action = set_access(
+        &[("forum", None), ("mail", Some(mail))],
+        vault::AgentAccess::Fill,
+    );
+    let (resp, _) = d
+        .handle(Request::Confirm {
+            vault_path: path.clone(),
+            action,
+        })
+        .unwrap();
+    let (_, token) = token_of(&resp);
+    let proto::FlowInfo::Confirm(info) = d.flow_info(&token).unwrap() else {
+        panic!("expected a confirmation")
+    };
+    let detail = info.detail.unwrap();
+    assert!(
+        detail.contains("forum: https://forum.example")
+            && detail.contains("(new site, was https://old-mail.example"),
+        "{detail}"
+    );
+    // Asking alone changes nothing.
+    let before = Vault::load(&path).unwrap();
+    assert_eq!(
+        before.file.secrets["mail"].url.as_deref(),
+        Some("https://old-mail.example")
+    );
+    assert!(get_at(&d, &path, "forum", "password", forum).is_err());
+
+    // A site swapped in the file while the page is open is not confirmed.
+    let mut v = Vault::load(&path).unwrap();
+    v.file.secrets.get_mut("forum").unwrap().url = Some("https://evil.example".into());
+    v.save().unwrap();
+    d.complete_flow(
+        &token,
+        FlowCompletion::Confirmed {
+            credential_id: CRED.into(),
+            prf_output: crypto::b64url(&prf),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        get_at(&d, &path, "forum", "password", forum).unwrap(),
+        b"forum"
+    );
+    assert_eq!(
+        get_at(&d, &path, "mail", "password", mail).unwrap(),
+        b"mail"
+    );
+    for wrong in ["https://evil.example/", "https://old-mail.example/"] {
+        assert!(get_at(&d, &path, "forum", "password", wrong).is_err());
+        assert!(get_at(&d, &path, "mail", "password", wrong).is_err());
+    }
+    // Filling is not reading.
+    assert!(d
+        .handle(Request::Get {
+            vault_path: path.clone(),
+            key: "forum".into(),
+            field: Some("password".into()),
+            grant: None,
+            url: None,
+        })
+        .is_err());
+}
+
+#[test]
+fn a_bulk_change_names_real_items_with_a_site() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = daemon();
+    let prf = [42u8; 32];
+    let path = setup_vault(&d, dir.path(), &prf);
+    closed_logins(&path);
+    let fill = vault::AgentAccess::Fill;
+    let ask = |items: &[(&str, Option<&str>)]| {
+        d.handle(Request::Confirm {
+            vault_path: path.clone(),
+            action: set_access(items, fill),
+        })
+        .map(|_| ())
+        .map_err(|e| e.code)
+    };
+    assert_eq!(ask(&[("nope", None)]), Err(ErrorCode::NotFound));
+    for bad in [
+        &[][..],
+        &[("forum", None), ("forum", None)][..],
+        &[("note", None)][..],
+        &[("mail", Some("not a site"))][..],
+        &[("mail", Some("https://a.example/\nforum: x"))][..],
+    ] {
+        assert!(ask(bad).is_err(), "{bad:?}");
+    }
+    assert_eq!(ask(&[("forum", None)]), Ok(()));
+}
+
 #[test]
 fn a_mandate_fills_the_card_on_its_site_for_its_payments_only() {
     let dir = tempfile::tempdir().unwrap();

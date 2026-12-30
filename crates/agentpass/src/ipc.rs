@@ -217,6 +217,23 @@ pub enum ConfirmAction {
         #[serde(default)]
         keys: Vec<String>,
     },
+    /// Set what agents may do with several items at once (one passkey for
+    /// all of them), and optionally correct their URLs. What is confirmed
+    /// is what the page listed: the daemon fills in each item's URL when it
+    /// takes the request and writes exactly that one.
+    SetAccess {
+        items: Vec<AccessChange>,
+        access: AgentAccess,
+    },
+}
+
+/// One item of [`ConfirmAction::SetAccess`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessChange {
+    pub key: String,
+    /// The site it belongs to; absent keeps the one it has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

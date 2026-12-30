@@ -28,6 +28,9 @@ use crate::secmem::{self, SecureBuf};
 use crate::vault::{self, AgentAccess, PasskeyEntry, RecoveryEntry, Vault, VaultFile};
 use agentpass_protocol as proto;
 
+/// Items one confirmation can open; a person has to be able to read the list.
+const SET_ACCESS_MAX: usize = 300;
+
 pub const DEFAULT_PORT: u16 = 47117;
 const FLOW_TTL: Duration = Duration::from_secs(60 * 60);
 /// Pending links per vault file and kind.
@@ -953,12 +956,16 @@ impl Daemon {
                 }
                 Ok((Response::Ok, None))
             }
-            Request::Confirm { vault_path, action } => {
+            Request::Confirm {
+                vault_path,
+                mut action,
+            } => {
                 let v = load_vault(&vault_path)?;
                 if v.file.passkeys.is_empty() {
                     return Err(Fail::invalid("this vault has no passkeys"));
                 }
                 check_action(&v, &action)?;
+                pin_sites(&v, &mut action);
                 let kind = FlowKind::Confirm {
                     vault_id: v.id().to_owned(),
                     action,
@@ -1782,6 +1789,65 @@ fn describe(v: &Vault, action: &ConfirmAction) -> (String, Option<String>) {
             },
             Some(describe_items(v, keys)),
         ),
+        ConfirmAction::SetAccess { items, access } => {
+            let what = match items.as_slice() {
+                [one] => one.key.clone(),
+                many => format!("{} items", many.len()),
+            };
+            let (title, meaning) = match access {
+                AgentAccess::Use => (
+                    format!("Let agents use {what} in vault {name}"),
+                    "Agents can then read these whenever the vault is unlocked:",
+                ),
+                AgentAccess::Fill => (
+                    format!("Let agents fill {what} into their sites, vault {name}"),
+                    "The browser can then fill each into its own site whenever the vault is \
+                     unlocked; agents never see the values:",
+                ),
+                AgentAccess::None => (
+                    format!("Close {what} in vault {name} to agents"),
+                    "Agents can then neither read nor fill these:",
+                ),
+            };
+            (title, Some(format!("{meaning}\n{}", describe_changes(v, items))))
+        }
+    }
+}
+
+/// One line per item, all of them: what is not listed is not confirmed.
+fn describe_changes(v: &Vault, items: &[ipc::AccessChange]) -> String {
+    let mut out = Vec::new();
+    for change in items {
+        let item = v.file.secrets.get(&change.key);
+        let old = item.and_then(|i| i.url.as_deref());
+        let url = change.url.as_deref().or(old);
+        let mut line = format!("{}: {}", change.key, url.unwrap_or("no site"));
+        if let Some(u) = item.and_then(|i| i.username.as_deref()) {
+            line.push_str(&format!(", {u}"));
+        }
+        if url != old {
+            line.push_str(&match old {
+                Some(old) => format!(" (new site, was {old})"),
+                None => " (new site)".to_owned(),
+            });
+        }
+        if crate::site::is_finance(url.unwrap_or_default(), &change.key) {
+            line.push_str(" (bank or payment)");
+        }
+        out.push(line);
+    }
+    out.join("\n")
+}
+
+/// Fixes the site each item is confirmed for, so that one changed in the file
+/// while the page is open is not what gets signed.
+fn pin_sites(v: &Vault, action: &mut ConfirmAction) {
+    if let ConfirmAction::SetAccess { items, .. } = action {
+        for change in items {
+            if change.url.is_none() {
+                change.url = v.file.secrets.get(&change.key).and_then(|i| i.url.clone());
+            }
+        }
     }
 }
 
@@ -1965,6 +2031,39 @@ fn check_action(v: &Vault, action: &ConfirmAction) -> Result<(), Fail> {
                 }
             }
         }
+        ConfirmAction::SetAccess { items, access } => {
+            if !(1..=SET_ACCESS_MAX).contains(&items.len()) {
+                return Err(Fail::invalid(format!(
+                    "name 1 to {SET_ACCESS_MAX} items at once"
+                )));
+            }
+            for (i, change) in items.iter().enumerate() {
+                let key = &change.key;
+                let item = v.file.secrets.get(key).ok_or_else(|| {
+                    Fail::new(
+                        ErrorCode::NotFound,
+                        format!("no secret named {key:?} in {}", v.path.display()),
+                    )
+                })?;
+                if items[..i].iter().any(|c| c.key == *key) {
+                    return Err(Fail::invalid(format!("{key} is listed twice")));
+                }
+                if let Some(url) = &change.url {
+                    if url.chars().count() > 2048
+                        || url.chars().any(char::is_control)
+                        || crate::site::origin(url).is_none()
+                    {
+                        return Err(Fail::invalid(format!(
+                            "{key}: {url:?} is not a site (https://example.com)"
+                        )));
+                    }
+                } else if *access == AgentAccess::Fill && item.url.is_none() {
+                    return Err(Fail::invalid(format!(
+                        "{key} has no URL, so there is no site to fill it into"
+                    )));
+                }
+            }
+        }
         ConfirmAction::Export | ConfirmAction::AcceptVault => {}
     }
     Ok(())
@@ -2080,6 +2179,31 @@ fn confirm(st: &mut State, token: &str, credential_id: &str, prf: &[u8]) -> Resu
                     "Agents can fill {item} into its site, vault {name} (confirmed with \"{label}\")"
                 ),
                 AgentAccess::None => format!("Closed {item} in vault {name} to agents"),
+            }
+        }
+        ConfirmAction::SetAccess { items, access } => {
+            check_action(&v, &action)?;
+            for change in items {
+                let invalid = |e: anyhow::Error| Fail::invalid(format!("{}: {e:#}", change.key));
+                if change.url.is_some() {
+                    let site = vault::ItemMeta {
+                        url: change.url.clone(),
+                        ..Default::default()
+                    };
+                    v.set_meta(&change.key, site).map_err(invalid)?;
+                }
+                v.reseal_item(&key, &change.key, *access).map_err(invalid)?;
+            }
+            v.save()?;
+            let n = items.len();
+            match access {
+                AgentAccess::Use => {
+                    format!("Agents can use {n} item(s) in vault {name} (confirmed with \"{label}\")")
+                }
+                AgentAccess::Fill => format!(
+                    "Agents can fill {n} item(s) into their sites, vault {name} (confirmed with \"{label}\")"
+                ),
+                AgentAccess::None => format!("Closed {n} item(s) in vault {name} to agents"),
             }
         }
         ConfirmAction::VaultInfo { scope, owners } => {

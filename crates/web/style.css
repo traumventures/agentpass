@@ -96,6 +96,7 @@ h1 { font-size: 16px; line-height: 24px; margin: 0 0 4px; font-weight: 600; lett
 h2 { font-size: 13px; line-height: 20px; font-weight: 500; margin: 0 0 12px; color: var(--ink); }
 p { margin: 0 0 12px; }
 .card > p:first-of-type:not(.error), form > p:first-of-type:not(.error) { color: var(--muted); margin-bottom: 20px; }
+.detail { white-space: pre-line; overflow-wrap: anywhere; max-height: 50vh; overflow-y: auto; }
 .muted { color: var(--muted); }
 small { display: block; font-size: 12px; line-height: 16px; margin-top: 6px; color: var(--faint); }
 code { font: 12px/1.5 var(--mono); color: var(--ink); word-break: break-all; }
