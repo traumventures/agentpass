@@ -1302,23 +1302,67 @@ impl Daemon {
             .collect()
     }
 
-    /// Starts an editor session for a known vault and returns its token; the
-    /// page still needs the passkey before anything is shown.
-    pub fn open_vault(&self, path: &str) -> Result<String, Fail> {
-        self.touch();
-        // Known paths are canonical (macOS: /var → /private/var); compare
-        // the same form so a page that sends the plain path still matches.
-        let canonical = vault::absolute(Path::new(path))
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| path.to_owned());
-        let path = canonical.as_str();
-        if !self.known_vaults().iter().any(|k| k.path == path) {
+    /// The canonical path of a known vault. Known paths are canonical (macOS:
+    /// /var → /private/var); comparing the same form lets a page that sends
+    /// the plain path still match.
+    fn known_path(&self, path: &str) -> Result<PathBuf, Fail> {
+        let canonical = vault::absolute(Path::new(path)).unwrap_or_else(|_| path.into());
+        let shown = canonical.display().to_string();
+        if !self.known_vaults().iter().any(|k| k.path == shown) {
             return Err(Fail::new(
                 ErrorCode::NotFound,
                 "unknown vault; open it once with `agentpass edit`",
             ));
         }
-        let v = load_vault(Path::new(path))?;
+        Ok(canonical)
+    }
+
+    /// Adds a new item to a known vault, locked or not, without a session: the
+    /// values are sealed to the vault's public key, and a taken name is
+    /// refused, so this can neither read nor replace anything. An unlocked
+    /// vault signs the item at once; a locked one does so at its next unlock
+    /// (see [`Vault::settle_item`]).
+    pub fn create_item(
+        &self,
+        path: &str,
+        ops: Vec<proto::EditOp>,
+    ) -> Result<proto::EditResult, Fail> {
+        self.reap();
+        self.touch();
+        let path = self.known_path(path)?;
+        let st = self.lock_state();
+        let _guard = vault::lock_for_update(&path)?;
+        let mut v = load_vault(&path)?;
+        let name = edit::create(&mut v, ops)?;
+        let closed = v.file.secrets[&name].agent_access() == vault::AgentAccess::None;
+        let mut message = format!("Saved {name} to {}", v.name());
+        match st.unlocked.get(v.id()) {
+            Some(u) => v
+                .accept_item(&u.key, &name)
+                .map_err(|e| Fail::internal(format!("{e:#}")))?,
+            None if closed => message.push_str(&format!(
+                ". It opens after `agentpass verify --accept {name}`"
+            )),
+            None => message.push_str(". Ready to use after the next unlock"),
+        }
+        drop(st);
+        v.save()?;
+        log!("{message}");
+        let mut event = crate::audit::Event::new("create");
+        event.vault = Some(v.name().to_owned());
+        event.key = Some(name);
+        self.audit(&event);
+        Ok(proto::EditResult {
+            message,
+            vault: summary(&v),
+        })
+    }
+
+    /// Starts an editor session for a known vault and returns its token; the
+    /// page still needs the passkey before anything is shown.
+    pub fn open_vault(&self, path: &str) -> Result<String, Fail> {
+        self.touch();
+        let v = load_vault(&self.known_path(path)?)?;
         let kind = FlowKind::Edit {
             vault_id: v.id().to_owned(),
             key: None,

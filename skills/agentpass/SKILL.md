@@ -12,7 +12,7 @@ agentpass keeps secrets in a `*.agentpass.toml` vault (default `secrets.agentpas
 1. **Never put a secret value into your context.** Don't print, echo, `cat`, log or write it to a file, and don't capture `agentpass get` output into something you read. Pass it straight to the command that needs it:
    - pipe it: `agentpass get KEY | some-command --password-stdin`
    - or as a child process's environment: `agentpass run -e KEY -- some-command args`
-2. **Values never pass through you.** You may add secrets yourself, but only with `agentpass generate` (random value) or by piping another command's output into `agentpass set` (see below). Beyond that:
+2. **Values never pass through you.** You may add new items yourself at any time, also while the vault is locked and without asking for an unlock, but only with a random value (`agentpass generate`, `agentpass add --generate`) or by piping another command's output into `agentpass set` or `agentpass add` (see below). Beyond that:
    - never ask the user to paste a secret into the chat, a terminal, a file, an env var or a script;
    - never type a value into a command line (`echo sk_... | agentpass set` puts it in your context and shell history), and never write values into the vault file, `.env` files or anything else yourself;
    - if the user offers to paste a secret here, decline and use `agentpass request` instead.
@@ -43,7 +43,7 @@ agentpass run -e NPM_TOKEN -- npm publish
 
 ## Asking for a new secret
 
-First check whether you can create it yourself; both work while the vault is locked, need no browser step, and replace existing names only with `--force`:
+First check whether you can create it yourself. All of these work while the vault is locked and need no passkey and no browser step. `generate` and `set` replace existing names only with `--force`, `add` never does:
 
 ```sh
 # A new password, key or token you choose (database user, webhook secret, …):
@@ -56,6 +56,9 @@ agentpass generate production/SESSION_SECRET -- sh -c 'printf %s "$SESSION_SECRE
 
 # A credential another command prints (API key creation, token exchange, …):
 some-cli tokens create --json | jq -r .token | agentpass set production/SOME_TOKEN -d "..."
+
+# A whole login in one step, e.g. for an account you register yourself:
+agentpass add web/example --type login --url https://example.com --username ops@example.com --generate
 ```
 
 Only ask the user when the value exists only on their side (a key from a dashboard, a password they know):

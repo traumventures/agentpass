@@ -107,6 +107,48 @@ enum Command {
         #[command(flatten)]
         browser: BrowserArgs,
     },
+    /// Add a new item in one step: a login, secret, card, note or totp, with
+    /// its metadata. Reads the value from stdin, or makes one with
+    /// --generate. Needs no unlock, no passkey and no browser, and never
+    /// replaces an existing item. `source:key` adds to another vault.
+    #[command(aliases = ["create", "save"])]
+    Add {
+        /// Name, with folders if any (e.g. web/GitHub).
+        key: String,
+        /// secret, login, card, note or totp.
+        #[arg(long = "type", value_name = "TYPE", default_value = "secret")]
+        kind: vault::ItemType,
+        /// Website or service URL.
+        #[arg(long)]
+        url: Option<String>,
+        /// User name or e-mail of a login.
+        #[arg(long)]
+        username: Option<String>,
+        /// Label (repeatable).
+        #[arg(long = "label", value_name = "LABEL")]
+        labels: Vec<String>,
+        /// What agents may do with the values: use, fill or none (default:
+        /// use, none for cards).
+        #[arg(long, value_name = "ACCESS")]
+        agents: Option<vault::AgentAccess>,
+        #[arg(short, long)]
+        description: Option<String>,
+        /// Store into this field instead of the type's main field.
+        #[arg(long)]
+        field: Option<String>,
+        /// Store a random value instead of reading one from stdin.
+        #[arg(long)]
+        generate: bool,
+        /// Number of characters for --generate.
+        #[arg(short, long, default_value_t = 32, requires = "generate")]
+        length: usize,
+        /// Characters to draw from for --generate.
+        #[arg(long, value_enum, default_value_t = Charset::Alnum, requires = "generate")]
+        charset: Charset,
+        /// Keep a trailing newline of stdin.
+        #[arg(long, conflicts_with = "generate")]
+        keep_newline: bool,
+    },
     /// Generate a random secret and store it. Works while locked; the value
     /// is never printed. With `-- COMMAND`, also runs the command with the
     /// new value in its environment (e.g. to set a database password) and
@@ -1273,6 +1315,69 @@ fn run(cli: Cli) -> Result<i32> {
             let v = locate(vault_arg)?;
             import_csv(&v, from, &csv, dry_run, agents, yes, sort.as_deref())
         }
+        Command::Add {
+            key,
+            kind,
+            url,
+            username,
+            labels,
+            agents,
+            description,
+            field,
+            generate,
+            length,
+            charset,
+            keep_newline,
+        } => {
+            if length == 0 {
+                return Err(exit(EXIT_USAGE, "--length must be at least 1"));
+            }
+            let (v, key) = match key.split_once(':') {
+                Some((name, key)) => {
+                    let registry = source::Registry::load()?;
+                    let s = registry.get(name).ok_or_else(|| {
+                        exit(
+                            EXIT_USAGE,
+                            format!("no source named {name:?}; `agentpass sources` lists them"),
+                        )
+                    })?;
+                    (s.load()?, key.to_owned())
+                }
+                None => (locate(vault_arg)?, key),
+            };
+            if !generate {
+                piped_input("add")?;
+            }
+            let _ = secmem::deny_same_user_inspection();
+            let value = if generate {
+                crate::crypto::random_secret(length, charset.alphabet())?
+            } else {
+                read_piped_value(keep_newline)?
+            };
+            let meta = vault::ItemMeta {
+                kind: Some(kind),
+                description,
+                url,
+                username,
+                labels: Some(labels),
+                agents,
+            };
+            let field = field.as_deref().unwrap_or(kind.primary_field());
+            let guard = vault::lock_for_update(&v.path)?;
+            let mut v = Vault::load(&v.path)?;
+            v.create_item(&key, meta, &[(field, value.as_slice())])
+                .map_err(|e| exit(EXIT_USAGE, format!("{e:#}")))?;
+            v.save()?;
+            drop(guard);
+            settle_if_unlocked(&v.path);
+            eprintln!("Added {key} ({}) to vault {}", kind.as_str(), v.name());
+            if v.file.secrets[&key].agent_access() == vault::AgentAccess::None {
+                eprintln!(
+                    "It is closed to agents; a person opens it for use with `agentpass verify --accept {key}`"
+                );
+            }
+            Ok(EXIT_OK)
+        }
         Command::Generate {
             key,
             description,
@@ -1352,34 +1457,10 @@ fn run(cli: Cli) -> Result<i32> {
             keep_newline,
             field,
         } => {
-            let stdin = std::io::stdin();
-            if stdin.is_terminal() {
-                return Err(exit(
-                    EXIT_USAGE,
-                    "pipe the value in, e.g. `some-command | agentpass set KEY`; to type it yourself use `agentpass request KEY` or `agentpass edit`",
-                ));
-            }
+            piped_input("set")?;
             let v = locate(vault_arg)?;
             let _ = secmem::deny_same_user_inspection();
-            let mut value = read_secret(&mut stdin.lock())?;
-            if !keep_newline {
-                let len = value.len();
-                let cut = {
-                    let s = value.as_slice();
-                    if s.ends_with(b"\r\n") {
-                        2
-                    } else {
-                        usize::from(s.ends_with(b"\n"))
-                    }
-                };
-                value.truncate(len - cut);
-            }
-            if value.is_empty() {
-                return Err(exit(
-                    EXIT_USAGE,
-                    "the value on stdin is empty; nothing stored",
-                ));
-            }
+            let value = read_piped_value(keep_newline)?;
             let previous = store_secret(
                 &v,
                 &key,
@@ -2156,6 +2237,41 @@ fn run(cli: Cli) -> Result<i32> {
             Ok(EXIT_OK)
         }
     }
+}
+
+/// Refuses a terminal as stdin: values are piped in, never typed.
+fn piped_input(command: &str) -> Result<()> {
+    if std::io::stdin().is_terminal() {
+        return Err(exit(
+            EXIT_USAGE,
+            format!("pipe the value in, e.g. `some-command | agentpass {command} KEY`; to type it yourself use `agentpass request KEY` or `agentpass edit`"),
+        ));
+    }
+    Ok(())
+}
+
+/// The value on stdin, without one trailing newline unless `keep_newline`.
+fn read_piped_value(keep_newline: bool) -> Result<SecureBuf> {
+    let mut value = read_secret(&mut std::io::stdin().lock())?;
+    if !keep_newline {
+        let len = value.len();
+        let cut = {
+            let s = value.as_slice();
+            if s.ends_with(b"\r\n") {
+                2
+            } else {
+                usize::from(s.ends_with(b"\n"))
+            }
+        };
+        value.truncate(len - cut);
+    }
+    if value.is_empty() {
+        return Err(exit(
+            EXIT_USAGE,
+            "the value on stdin is empty; nothing stored",
+        ));
+    }
+    Ok(value)
 }
 
 /// Reads all of `r` into locked memory (at most [`crate::crypto::MAX_VALUE_LEN`] bytes).

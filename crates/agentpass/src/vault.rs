@@ -503,6 +503,39 @@ impl Vault {
         Ok(())
     }
 
+    /// Adds a new item. Needs no private key, so it works while the vault is
+    /// locked: the values are sealed to the vault's public key. It never
+    /// replaces anything: a taken name is refused, and nothing is changed on
+    /// an error.
+    pub fn create_item(
+        &mut self,
+        name: &str,
+        meta: ItemMeta,
+        values: &[(&str, &[u8])],
+    ) -> Result<()> {
+        validate_key_name(name)?;
+        if self.file.secrets.contains_key(name) {
+            bail!("{name} already exists in vault {}", self.name());
+        }
+        if values.is_empty() {
+            bail!("{name}: a new item needs a value");
+        }
+        // The access the values are sealed with comes from the metadata, so
+        // that goes first.
+        let made = self.set_meta(name, meta).and_then(|()| {
+            values.iter().try_for_each(|(field, value)| {
+                if value.is_empty() {
+                    bail!("{name}.{field}: the value is empty");
+                }
+                self.set_field(name, field, value)
+            })
+        });
+        if made.is_err() {
+            self.file.secrets.remove(name);
+        }
+        made
+    }
+
     /// Decrypts one field of an item, with the access agents have to it:
     /// the declared access only if the field was sealed with it (see
     /// [`Opened::access`]).

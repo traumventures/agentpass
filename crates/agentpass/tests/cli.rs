@@ -373,7 +373,7 @@ fn values_are_never_taken_from_the_command_line() {
     let sb = Sandbox::new();
     // Values come from stdin or the generator, never from argv (shell
     // history, process list).
-    for args in [&["set", "K", "v"][..], &["add", "K"], &["put", "K"]] {
+    for args in [&["set", "K", "v"][..], &["add", "K", "v"], &["put", "K"]] {
         let out = sb.run(args, Some(b"v"));
         assert_eq!(code(&out), 2, "`{}` must be rejected", args.join(" "));
     }
@@ -618,6 +618,66 @@ fn agents_add_secrets_while_locked_without_seeing_them() {
     let list = sb.run(&["list", "--json"], None);
     let list: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
     assert_eq!(list.as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn add_stores_a_whole_new_login_while_locked_and_never_replaces_one() {
+    let mut sb = Sandbox::new();
+    sb.start_daemon();
+    let login = [
+        "add",
+        "web/shop",
+        "--type",
+        "login",
+        "--url",
+        "https://shop.example",
+        "--username",
+        "ops",
+        "--label",
+        "dev",
+    ];
+    let out = sb.run(&login, Some(b"shop-pw\n"));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(out.stdout.is_empty() && !err.contains("shop-pw"));
+    assert_eq!(code(&sb.run(&["status"], None)), 3, "must stay locked");
+
+    // A taken name is refused, also under the other names of the command.
+    let before = std::fs::read_to_string(sb.vault()).unwrap();
+    assert!(!before.contains("shop-pw"));
+    for name in ["add", "create", "save"] {
+        assert_eq!(code(&sb.run(&[name, "web/shop"], Some(b"other"))), 2);
+    }
+    assert_eq!(code(&sb.run(&["add", "EMPTY"], Some(b"\n"))), 2);
+    assert_eq!(std::fs::read_to_string(sb.vault()).unwrap(), before);
+
+    let out = sb.run(
+        &[
+            "add",
+            "web/new",
+            "--type",
+            "login",
+            "--generate",
+            "-l",
+            "20",
+        ],
+        None,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    sb.unlock(900);
+    assert_eq!(sb.run(&["get", "web/shop"], None).stdout, b"shop-pw");
+    assert_eq!(sb.run(&["get", "web/new"], None).stdout.len(), 20);
+    // Signed by the unlock: autofill finds it for its site.
+    let out = sb.run(
+        &["get", "web/shop", "--url", "https://shop.example/login"],
+        None,
+    );
+    assert_eq!(out.stdout, b"shop-pw");
 }
 
 #[test]

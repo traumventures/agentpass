@@ -314,12 +314,14 @@ button.chip.active { background: var(--surface); color: var(--ink); box-shadow: 
 .gen input[type=number] { width: 4.5rem; min-height: 28px; padding: 3px 8px; font-size: 12px; }
 .gen .check { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); cursor: pointer; }
 .gen .check input { accent-color: var(--primary); margin: 0; }
-.save-target select {
+.save-page select {
   width: 100%; padding-right: 30px; cursor: pointer; text-overflow: ellipsis;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M3 4.5l3 3 3-3' fill='none' stroke='%238a8a8a' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
   background-repeat: no-repeat; background-position: right 10px center; background-size: 12px;
 }
-.save-target .field > strong { font-weight: 500; }
+.save-page .field > strong { font-weight: 500; }
+.vault-form .more { margin-bottom: 14px; }
+.vault-form .more > summary { cursor: pointer; font-size: 12px; color: var(--muted); margin-bottom: 10px; }
 .vault-group {
   display: flex; justify-content: space-between; align-items: center; gap: 8px; min-height: 26px; padding: 8px 10px 2px;
   font-size: 11px; font-weight: 500; color: var(--faint); text-transform: uppercase; letter-spacing: .04em;
@@ -340,6 +342,11 @@ main.vault-main.popup { max-width: none; min-height: 0; height: 100%; padding: 1
 main.popup h1 { font-size: 15px; line-height: 22px; }
 main.popup > p, main.popup .hint { font-size: 12px; }
 main.popup > button.primary { width: auto; align-self: flex-start; }
+.save-page { min-width: 0; }
+main.popup .save-page { flex: 1; min-height: 0; overflow: auto; padding: 2px 40px 2px 2px; }
+main.popup .save-page .field { margin-bottom: 10px; }
+/* Save stays in sight while the fields scroll under it. */
+main.popup .save-page .actions { position: sticky; bottom: -2px; margin: 0; padding: 8px 0; background: var(--panel); }
 .vault-app.popup { grid-template-columns: 14rem 1fr; gap: 0; min-height: 0; height: 100%; }
 .vault-app.popup .vault-side { padding-right: 10px; min-height: 0; }
 .vault-app.popup .vault-items { max-height: none; flex: 1; min-height: 0; margin: 0 -2px; }

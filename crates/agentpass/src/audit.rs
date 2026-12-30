@@ -17,7 +17,7 @@ pub struct Event {
     /// RFC 3339, seconds.
     pub at: String,
     /// `get`, `fill`, `reveal`, `mandate`, `mandate_used`, `revoke`,
-    /// `narrow`, `open`, `move`, `declined`.
+    /// `narrow`, `open`, `move`, `create`, `declined`.
     pub event: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault: Option<String>,

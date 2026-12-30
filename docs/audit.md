@@ -30,7 +30,7 @@ has been done yet.
 | Person with a passkey | everything | — |
 | Paper key holder | full recovery (offline) | — |
 | Agent (same Unix user) | reading items open to agents while the vault is unlocked | raising its own rights, reading closed items, changing keys/owners/scope, choosing where a login is filled |
-| Other local users | nothing | socket and files are `0600`/`0700`, peer-uid check |
+| Other local users | nothing | socket and files are `0600`/`0700`, peer-uid check; the web port is open to them, see limit 7 |
 | Web pages in the browser | nothing | daemon UI accepts `localhost` hosts and same-origin POSTs only; autofill only on the login's signed site |
 | Git remote / backup repo | storing ciphertext | reading anything |
 
@@ -56,6 +56,11 @@ needs a passkey confirmation in the browser, which only the person can give.
 - **Confirmations** (`daemon/mod.rs`, `daemon/web.rs`, `crates/web`): one-time
   link tokens in the URL fragment, 60 min, burn after failed attempts; grants
   valid five minutes and bound to the action shown on the page.
+- **New items without a passkey** (`Vault::create_item`, `daemon/edit.rs`
+  `create`, `POST /api/vaults/create`, `agentpass add`): one new item per call,
+  sealed to the public key; a taken name and every other operation are refused.
+  Check that no input reaches an existing item. The route needs no token but
+  has the same host and origin guard as every POST.
 - **Daemon memory** (`secmem.rs`): `mlock`, `MADV_DONTDUMP`, guard pages,
   zeroize on lock/expiry/sleep/logout, `PR_SET_DUMPABLE=0`,
   `PT_DENY_ATTACH`, no core dumps.
@@ -120,6 +125,14 @@ Run: `cargo test --workspace`, `cd e2e && npx playwright test`.
    signature.
 6. **After the value leaves:** what a program does with a piped value, or a
    page with a filled password, is outside agentpass.
+
+7. **Anyone who reaches the local port can add items.** The web port listens on
+   localhost, where other users of the machine can connect and forge the
+   `Origin` header. `GET /api/vaults` gives them item metadata, and
+   `POST /api/vaults/create` lets them add items; neither reads a value or
+   changes a stored item. An item added this way counts as signed once the
+   vault is unlocked, so a stranger could plant a login that autofill then
+   offers for its site. Such items show in the list and in `agentpass audit`.
 
 ## Questions for the auditor
 
