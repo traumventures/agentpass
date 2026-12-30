@@ -72,7 +72,13 @@ needs a passkey confirmation in the browser, which only the person can give.
 - **Backup / emergency export** (`backup.rs`): age-encrypted to the signed
   paper keys only; refuses while the key metadata was changed by hand.
 - **Import** (`import.rs`): CSV of other managers; values go straight into
-  sealed fields.
+  sealed fields. Website logins default to `fill`, banks and payment services
+  (a word list on host and name, `site.rs` `is_finance`), notes and cards to
+  `none`. The list is a default, not a boundary: a bank it misses is `fill`.
+- **Bulk access** (`ConfirmAction::SetAccess`): one passkey sets the access of
+  up to 300 items. The page lists every item with its site; the daemon pins
+  those sites when it opens the page and writes them on confirmation, so a
+  file edited meanwhile does not change what gets signed.
 
 ## Tests that cover it
 

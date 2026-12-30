@@ -744,9 +744,94 @@ fn sorts_a_proton_export_from_metadata_without_values() {
     for other in ["Netflix", "Forum", "Visa"] {
         assert!(!list.contains(other), "{other} in {list}");
     }
-    // Imported items are closed to agents unless --agents use.
+    // An imported login fills into its own site; nobody reads it.
     sb.unlock(900);
     assert!(!sb.run(&["get", "Work/Hetzner"], None).status.success());
+    let at = |url: &str| {
+        let args = ["get", "Work/Hetzner", "--field", "password", "--url", url];
+        sb.run(&args, None)
+    };
+    assert_eq!(at("https://accounts.hetzner.com/login").stdout, b"hz-pw");
+    assert!(!at("https://evil.example/").status.success());
+}
+
+#[test]
+fn imports_open_logins_for_filling_but_not_banks_and_close_again() {
+    let mut sb = Sandbox::new();
+    sb.start_daemon();
+    let csv = sb.dir.path().join("proton.csv");
+    std::fs::write(
+        &csv,
+        "type,name,url,email,username,password,note,totp,createTime,modifyTime,vault\n\
+         login,Forum,https://forum.example/,leo,,fo-pw,,,1,2,Personal\n\
+         login,Bank,https://www.sparkasse-example.de/,leo,,ba-pw,,,1,2,Personal\n\
+         login,Router,,leo,,ro-pw,,,1,2,Personal\n\
+         note,Memo,,,,,memo-text,,1,2,Personal\n",
+    )
+    .unwrap();
+    let args = ["import", "--from", "proton", csv.to_str().unwrap(), "--yes"];
+    let out = sb.run(&args, None);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{err}");
+    assert!(
+        err.contains("1 open, 3 closed") && err.contains("Personal/Bank"),
+        "{err}"
+    );
+    let access = |sb: &Sandbox, key: &str| {
+        let file: toml::Value =
+            toml::from_str(&std::fs::read_to_string(sb.vault()).unwrap()).unwrap();
+        file["items"][key]
+            .get("agents")
+            .and_then(|a| a.as_str())
+            .map(str::to_owned)
+    };
+    assert_eq!(access(&sb, "Personal/Forum").as_deref(), Some("fill"));
+    for closed in ["Personal/Bank", "Personal/Router", "Personal/Memo"] {
+        assert_eq!(access(&sb, closed).as_deref(), Some("none"), "{closed}");
+    }
+
+    // The only login left for --logins is the bank, which has to be named.
+    let out = sb.run(&["agents", "fill", "--logins"], None);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{err}");
+    assert!(
+        err.contains("Personal/Bank") && err.contains("Nothing to change"),
+        "{err}"
+    );
+    assert_eq!(code(&sb.run(&["agents", "fill"], None)), 2);
+    assert_eq!(code(&sb.run(&["agents", "fill", "Personal/Nope"], None)), 4);
+    assert_eq!(
+        code(&sb.run(&["agents", "fill", "--url", "Personal/Forum"], None)),
+        2
+    );
+
+    // With --no-wait: the link on stdout, the flow to wait for on stderr, and
+    // nothing changed before the passkey.
+    let out = sb.run(&["agents", "fill", "Personal/Bank", "--no-wait"], None);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{err}");
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("http://"));
+    assert!(err.lines().any(|l| l.starts_with("flow: ")), "{err}");
+    assert_eq!(access(&sb, "Personal/Bank").as_deref(), Some("none"));
+
+    // Closing needs no passkey.
+    let out = sb.run(&["agents", "none", "Personal/Forum"], None);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(access(&sb, "Personal/Forum").as_deref(), Some("none"));
+    sb.unlock(900);
+    let args = [
+        "get",
+        "Personal/Forum",
+        "--field",
+        "password",
+        "--url",
+        "https://forum.example/",
+    ];
+    assert!(!sb.run(&args, None).status.success());
 }
 
 #[test]

@@ -442,7 +442,7 @@ fn confirm(props: &ConfirmProps) -> Html {
         <form {onsubmit}>
             <h1>{ "Confirm" }</h1>
             <p><b>{ &props.info.action }</b></p>
-            if let Some(d) = &props.info.detail { <p>{ d }</p> }
+            if let Some(d) = &props.info.detail { <p class="detail">{ d }</p> }
             <VaultCard vault={props.info.vault.clone()} />
             if let Some(e) = &*error { <p class="error" role="alert">{ e }</p> }
             <button type="submit" class="primary" disabled={*busy}>

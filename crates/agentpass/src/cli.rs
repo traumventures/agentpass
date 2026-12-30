@@ -11,7 +11,8 @@ use clap::{Args, Parser, Subcommand};
 
 use crate::identity::{Identity, KeyKind};
 use crate::ipc::{
-    Client, ConfirmAction, DaemonError, ErrorCode, FlowState, Request, Response, VaultStatus,
+    AccessChange, Client, ConfirmAction, DaemonError, ErrorCode, FlowState, Request, Response,
+    VaultStatus,
 };
 use crate::secmem::{self, SecureBuf};
 use crate::source;
@@ -374,6 +375,28 @@ enum Command {
         #[arg(short, long)]
         description: Option<String>,
     },
+    /// Set what agents may do with many items at once, confirmed with one
+    /// passkey: `agents fill --logins` opens every website login for
+    /// filling, except banks and payment services. Closing (none) needs no
+    /// passkey.
+    Agents {
+        /// use (read the values: `get`, `run`), fill (only into the page of
+        /// the item's URL, never shown) or none.
+        #[arg(value_name = "ACCESS")]
+        access: vault::AgentAccess,
+        /// Items to change; a bank or payment service only when named here.
+        #[arg(value_name = "KEY")]
+        keys: Vec<String>,
+        /// Every login with a URL, except banks and payment services.
+        #[arg(long)]
+        logins: bool,
+        /// Correct an item's URL in the same confirmation (repeatable).
+        #[arg(long = "url", value_name = "KEY=URL")]
+        urls: Vec<String>,
+        /// Print the link and flow id, and don't wait (see `agentpass wait`).
+        #[arg(long)]
+        no_wait: bool,
+    },
     /// Check that the vault's keys, scope, owners and every item's type,
     /// URL, user name and agent access are signed with the vault key (they
     /// are plain text in the file). Needs the vault unlocked (`--accept`
@@ -449,9 +472,10 @@ enum Command {
         /// Only show what would be imported.
         #[arg(long)]
         dry_run: bool,
-        /// Whether agents may use the imported logins and notes: use or none
-        /// (default: none; open single items later with `agents KEY use`).
-        /// Cards are always none.
+        /// What agents may do with every imported item: use, fill or none.
+        /// Default: website logins fill (into their own site, never shown);
+        /// banks and payment services, notes and other items none. Cards are
+        /// always none. Change it later with `agentpass agents`.
         #[arg(long, value_name = "ACCESS")]
         agents: Option<vault::AgentAccess>,
         /// Import without asking (needed when not at a terminal). With
@@ -1116,6 +1140,13 @@ fn run(cli: Cli) -> Result<i32> {
             }
             Ok(EXIT_OK)
         }
+        Command::Agents {
+            access,
+            keys,
+            logins,
+            urls,
+            no_wait,
+        } => set_agents(&locate(vault_arg)?, access, keys, logins, &urls, no_wait),
         Command::Verify { accept, keys } => {
             let v = locate(vault_arg)?;
             let client = Client::connect_or_spawn()?;
@@ -1824,17 +1855,7 @@ fn run(cli: Cli) -> Result<i32> {
                 purpose,
             };
             if no_wait {
-                let resp = client.request(&Request::Confirm {
-                    vault_path: v.path.clone(),
-                    action,
-                })?;
-                let browser = BrowserArgs {
-                    open: false,
-                    wait: false,
-                    timeout: "15m".to_owned(),
-                };
-                browser_flow(&client, resp, &browser, "confirm the payment mandate")?;
-                return Ok(EXIT_OK);
+                return link_only(&client, &v, action, "confirm the payment mandate");
             }
             let id = confirm_in_browser(&client, &v, action, "confirm the payment mandate")?;
             println!("{id}");
@@ -2270,6 +2291,21 @@ fn confirm_in_browser(
     Ok(flow_id)
 }
 
+/// `--no-wait`: the link and the flow id of a confirmation.
+fn link_only(client: &Client, v: &Vault, action: ConfirmAction, what: &str) -> Result<i32> {
+    let resp = client.request(&Request::Confirm {
+        vault_path: v.path.clone(),
+        action,
+    })?;
+    let browser = BrowserArgs {
+        open: false,
+        wait: false,
+        timeout: "15m".to_owned(),
+    };
+    browser_flow(client, resp, &browser, what)?;
+    Ok(EXIT_OK)
+}
+
 /// Polls a browser flow until it finishes. Returns its detail.
 fn wait_flow(client: &Client, flow_id: &str, timeout: Duration) -> Result<Option<String>> {
     let deadline = (!timeout.is_zero()).then(|| Instant::now() + timeout);
@@ -2625,6 +2661,127 @@ fn import_metadata(from: crate::import::Source, file: &Path) -> Result<i32> {
     Ok(EXIT_OK)
 }
 
+/// What agents may do with an imported item unless `--agents` says otherwise:
+/// logins fill into their own site, everything a person would not expect an
+/// agent to touch stays closed.
+fn import_access(
+    e: &crate::import::Entry,
+    wanted: Option<vault::AgentAccess>,
+) -> vault::AgentAccess {
+    use vault::{AgentAccess, ItemType};
+    match (e.kind, wanted, e.url.as_deref()) {
+        (ItemType::Card, ..) => AgentAccess::None,
+        // Nothing can be filled without a site.
+        (_, Some(AgentAccess::Fill), None) => AgentAccess::None,
+        (_, Some(access), _) => access,
+        (ItemType::Login, None, Some(url))
+            if crate::site::origin(url).is_some() && !crate::site::is_finance(url, &e.key) =>
+        {
+            AgentAccess::Fill
+        }
+        _ => AgentAccess::None,
+    }
+}
+
+/// `agentpass agents`: one access for many items, one confirmation.
+fn set_agents(
+    v: &Vault,
+    access: vault::AgentAccess,
+    keys: Vec<String>,
+    logins: bool,
+    urls: &[String],
+    no_wait: bool,
+) -> Result<i32> {
+    use vault::{AgentAccess, ItemType};
+    let mut changes: std::collections::BTreeMap<String, Option<String>> =
+        keys.into_iter().map(|k| (k, None)).collect();
+    for pair in urls {
+        let (key, url) = pair
+            .split_once('=')
+            .filter(|(k, u)| !k.is_empty() && !u.is_empty())
+            .ok_or_else(|| exit(EXIT_USAGE, format!("--url takes KEY=URL, not {pair:?}")))?;
+        changes.insert(key.to_owned(), Some(url.to_owned()));
+    }
+    if let Some(missing) = changes
+        .keys()
+        .find(|k| !v.file.secrets.contains_key(k.as_str()))
+    {
+        return Err(exit(
+            EXIT_NOT_FOUND,
+            format!("no item {missing} in vault {}", v.name()),
+        ));
+    }
+    if changes.is_empty() && !logins {
+        return Err(exit(
+            EXIT_USAGE,
+            "name items, or pass --logins for every website login",
+        ));
+    }
+    if logins {
+        let mut kept = Vec::new();
+        for (key, item) in &v.file.secrets {
+            let Some(url) = item.url.as_deref() else {
+                continue;
+            };
+            if item.kind != ItemType::Login
+                || item.agent_access() == access
+                || changes.contains_key(key)
+                || crate::site::origin(url).is_none()
+            {
+                continue;
+            }
+            if access != AgentAccess::None && crate::site::is_finance(url, key) {
+                kept.push(key.as_str());
+                continue;
+            }
+            changes.insert(key.clone(), None);
+        }
+        if !kept.is_empty() {
+            eprintln!(
+                "Left as they are (bank or payment; name them to include them): {}",
+                kept.join(", ")
+            );
+        }
+    }
+    if changes.is_empty() {
+        eprintln!("Nothing to change.");
+        return Ok(EXIT_OK);
+    }
+    if access == AgentAccess::None {
+        if !urls.is_empty() {
+            return Err(exit(
+                EXIT_USAGE,
+                "--url needs use or fill; `agentpass meta` changes a closed item",
+            ));
+        }
+        let _guard = vault::lock_for_update(&v.path)?;
+        let mut v = Vault::load(&v.path)?;
+        for key in changes.keys() {
+            v.close_item(key)?;
+        }
+        v.save()?;
+        drop(_guard);
+        settle_if_unlocked(&v.path);
+        eprintln!("Closed {} item(s) to agents.", changes.len());
+        return Ok(EXIT_OK);
+    }
+    let items = changes
+        .into_iter()
+        .map(|(key, url)| AccessChange { key, url })
+        .collect();
+    let action = ConfirmAction::SetAccess { items, access };
+    let what = match access {
+        AgentAccess::Fill => "confirm that agents may fill them into their sites",
+        _ => "confirm that agents may use them",
+    };
+    let client = Client::connect_or_spawn()?;
+    if no_wait {
+        return link_only(&client, v, action, what);
+    }
+    confirm_in_browser(&client, v, action, what)?;
+    Ok(EXIT_OK)
+}
+
 fn import_csv(
     v: &Vault,
     from: crate::import::Source,
@@ -2704,6 +2861,24 @@ fn import_csv(
         from.label(),
         v.name()
     );
+    let (open, shut): (Vec<_>, Vec<_>) = plan
+        .new
+        .iter()
+        .partition(|e| import_access(e, agents) != vault::AgentAccess::None);
+    if !plan.new.is_empty() {
+        eprintln!("Agents: {} open, {} closed", open.len(), shut.len());
+        let banks: Vec<&str> = shut
+            .iter()
+            .filter(|e| e.kind == vault::ItemType::Login && e.url.is_some())
+            .map(|e| e.key.as_str())
+            .collect();
+        if agents.is_none() && !banks.is_empty() {
+            eprintln!(
+                "Closed logins (bank, payment service or no usable address): {}",
+                banks.join(", ")
+            );
+        }
+    }
     if dry_run || plan.new.is_empty() {
         return Ok(EXIT_OK);
     }
@@ -2777,10 +2952,7 @@ fn import_csv(
     };
     let mut closed = Vec::new();
     for e in &plan.new {
-        let access = match e.kind {
-            vault::ItemType::Card => vault::AgentAccess::None,
-            _ => agents.unwrap_or(vault::AgentAccess::None),
-        };
+        let access = import_access(e, agents);
         v.set_meta(
             &e.key,
             vault::ItemMeta {

@@ -88,7 +88,7 @@ Every item says what agents may do with it (`agents` in `list --json`):
 
 Don't work around exit 1; editing the vault file does not open an item (the access is sealed into every value). Every read, fill and payment lands in the audit log (`agentpass audit`). Paper keys (`recovery`), `unlock --paper-key` and `export --keepass` are for the user at a terminal; never run them yourself.
 
-Only with confirmation: whatever gives agents more needs the user to confirm it with a passkey in the browser: `meta --agents use` or `--agents fill` on a narrower item (or a `--type` that opens an item), `mandate`, `name --scope/--owner`, `passkey add|remove`, `verify --accept`, `meta --url/--username/--type` on a stored item, `recovery add|remove`, `member add|rm`, `identity paper`, `get --reveal` of a closed item, `export --keepass`. These commands block until the confirmation is done, so don't run them yourself: tell the user the exact command to run in their terminal and what it changes. If the user declines, accept it. Restricting works directly: `meta --agents fill` (needs the vault unlocked) or `meta --agents none`. Importing another password manager (`import --from …`) is the user's job: their CSV export holds every password in plain text, so never read or open it.
+Only with confirmation: whatever gives agents more needs the user to confirm it with a passkey in the browser: `meta --agents use` or `--agents fill` on a narrower item (or a `--type` that opens an item), `agents use|fill` (many items, one passkey: `agents fill --logins` opens every website login except banks and payment services), `mandate`, `name --scope/--owner`, `passkey add|remove`, `verify --accept`, `meta --url/--username/--type` on a stored item, `recovery add|remove`, `member add|rm`, `identity paper`, `get --reveal` of a closed item, `export --keepass`. These commands block until the confirmation is done, so don't run them yourself: tell the user the exact command to run in their terminal and what it changes. If the user declines, accept it. Restricting works directly: `meta --agents fill` (needs the vault unlocked) or `meta --agents none` / `agents none KEY…`. A site you need that answers "for the user only" is no dead end: tell the user `agentpass agents fill KEY`. Importing another password manager (`import --from …`) is the user's job: their CSV export holds every password in plain text, so never read or open it.
 
 ## Paying with a card: only with a mandate
 
@@ -145,7 +145,7 @@ When the user wants to move only some rows of another password manager's CSV exp
    ```
 4. Tell the user the command and leave it to them (it shows a checklist, business preselected, unsure and private not; cards are left out):
    `agentpass --file <company vault> import --from proton FILE.csv --sort sort.json`
-   Afterwards it offers to delete the CSV.
+   Afterwards it offers to delete the CSV. Imported website logins are `fill`, banks and payment services, notes and cards `none`.
 
 ## Folders and several vaults
 
