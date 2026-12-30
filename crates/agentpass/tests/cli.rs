@@ -660,6 +660,8 @@ fn add_stores_a_whole_new_login_while_locked_and_never_replaces_one() {
             "--generate",
             "-l",
             "20",
+            "--agents",
+            "use",
         ],
         None,
     );
@@ -670,7 +672,8 @@ fn add_stores_a_whole_new_login_while_locked_and_never_replaces_one() {
     );
 
     sb.unlock(900);
-    assert_eq!(sb.run(&["get", "web/shop"], None).stdout, b"shop-pw");
+    // Agents fill a new login into its site, but do not read it.
+    assert_eq!(code(&sb.run(&["get", "web/shop"], None)), 1);
     assert_eq!(sb.run(&["get", "web/new"], None).stdout.len(), 20);
     // Signed by the unlock: autofill finds it for its site.
     let out = sb.run(
@@ -678,6 +681,55 @@ fn add_stores_a_whole_new_login_while_locked_and_never_replaces_one() {
         None,
     );
     assert_eq!(out.stdout, b"shop-pw");
+}
+
+#[test]
+fn new_items_get_the_access_of_an_import_unless_asked_otherwise() {
+    let mut sb = Sandbox::new();
+    sb.start_daemon();
+    let run = |args: &[&str], input: Option<&[u8]>| {
+        let out = sb.run(args, input);
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{args:?}: {err}");
+        err
+    };
+    let access = |key: &str| {
+        let list = sb.run(&["list", "--json"], None).stdout;
+        let list: serde_json::Value = serde_json::from_slice(&list).unwrap();
+        let item = list.as_array().unwrap().iter().find(|i| i["key"] == key);
+        item.unwrap()["agents"].as_str().unwrap().to_owned()
+    };
+    let forum = ["--type", "login", "--url", "https://forum.example"];
+    let bank = ["--type", "login", "--url", "https://www.sparkasse-x.de"];
+
+    let err = run(&[&["add", "forum"][..], &forum].concat(), Some(b"pw"));
+    assert!(err.contains("fill it into its own site"), "{err}");
+    let err = run(&[&["add", "money"][..], &bank].concat(), Some(b"pw"));
+    assert!(err.contains("closed to agents"), "{err}");
+    run(&["add", "router", "--type", "login"], Some(b"pw"));
+    run(&["add", "TOKEN"], Some(b"tok"));
+    let open = [&["add", "asked"][..], &forum, &["--agents", "use"]].concat();
+    run(&open, Some(b"pw"));
+
+    // The same in two steps: metadata first, then the value.
+    run(&["meta", "later", "--type", "login"], None);
+    assert_eq!(access("later"), "none");
+    run(&["meta", "later", "--url", "https://later.example"], None);
+    run(&["set", "later"], Some(b"pw"));
+    run(&[&["meta", "later-bank"][..], &bank].concat(), None);
+    run(&["set", "later-bank"], Some(b"pw"));
+
+    for (key, want) in [
+        ("forum", "fill"),
+        ("money", "none"),
+        ("router", "none"),
+        ("TOKEN", "use"),
+        ("asked", "use"),
+        ("later", "fill"),
+        ("later-bank", "none"),
+    ] {
+        assert_eq!(access(key), want, "{key}");
+    }
 }
 
 #[test]

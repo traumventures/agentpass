@@ -127,8 +127,9 @@ enum Command {
         /// Label (repeatable).
         #[arg(long = "label", value_name = "LABEL")]
         labels: Vec<String>,
-        /// What agents may do with the values: use, fill or none (default:
-        /// use, none for cards).
+        /// What agents may do with the values: use, fill or none. Default:
+        /// fill for a login with a URL, none for banks, payment services,
+        /// logins without a URL and cards, use for the rest.
         #[arg(long, value_name = "ACCESS")]
         agents: Option<vault::AgentAccess>,
         #[arg(short, long)]
@@ -410,7 +411,7 @@ enum Command {
         clear_labels: bool,
         /// What agents may do with the values: use (read them: `get`, `run`),
         /// fill (only into the page of the item's URL, never shown) or none
-        /// (default: use, none for cards; aliases get, run, deny). Sealed into
+        /// (an item without values yet: as with `add`; aliases get, run, deny). Sealed into
         /// every value; widening asks for a passkey.
         #[arg(long, value_name = "ACCESS")]
         agents: Option<vault::AgentAccess>,
@@ -1093,6 +1094,7 @@ fn run(cli: Cli) -> Result<i32> {
                             "nothing to change; pass --type, --url, --username, --label, --agents or --description",
                         ));
             }
+            let agents_given = meta.agents.is_some();
             let signed_change =
                 meta.kind.is_some() || meta.url.is_some() || meta.username.is_some();
             let path = vault::locate(vault_arg)?;
@@ -1101,6 +1103,15 @@ fn run(cli: Cli) -> Result<i32> {
             let before = v.file.secrets.get(&key).cloned();
             v.set_meta(&key, meta)
                 .map_err(|e| exit(EXIT_USAGE, format!("{e:#}")))?;
+            // Still without values: a new item gets the access `add` would
+            // give it, unless a person or agent chose another one before.
+            let untouched = before
+                .as_ref()
+                .is_none_or(|b| b.fields.is_empty() && b.agent_access() == b.new_item_agents(&key));
+            if !agents_given && untouched {
+                let item = v.file.secrets.get_mut(&key).expect("just set");
+                item.declare_agents(item.new_item_agents(&key));
+            }
             // The access is sealed into every value and signed: widening it
             // is a person's decision (the daemon reseals after a passkey),
             // narrowing to `fill` needs the vault key (the daemon, unlocked),
@@ -1371,10 +1382,17 @@ fn run(cli: Cli) -> Result<i32> {
             drop(guard);
             settle_if_unlocked(&v.path);
             eprintln!("Added {key} ({}) to vault {}", kind.as_str(), v.name());
-            if v.file.secrets[&key].agent_access() == vault::AgentAccess::None {
-                eprintln!(
+            match (v.file.secrets[&key].agent_access(), kind) {
+                (vault::AgentAccess::None, vault::ItemType::Login) => eprintln!(
+                    "It is closed to agents (bank or payment service, no website, or asked for); a person confirms it with `agentpass verify --accept {key}` or opens it for filling with `agentpass agents fill {key}`"
+                ),
+                (vault::AgentAccess::None, _) => eprintln!(
                     "It is closed to agents; a person opens it for use with `agentpass verify --accept {key}`"
-                );
+                ),
+                (vault::AgentAccess::Fill, _) => {
+                    eprintln!("Agents may fill it into its own site, not read it")
+                }
+                (vault::AgentAccess::Use, _) => {}
             }
             Ok(EXIT_OK)
         }
@@ -2790,11 +2808,7 @@ fn import_access(
         // Nothing can be filled without a site.
         (_, Some(AgentAccess::Fill), None) => AgentAccess::None,
         (_, Some(access), _) => access,
-        (ItemType::Login, None, Some(url))
-            if crate::site::origin(url).is_some() && !crate::site::is_finance(url, &e.key) =>
-        {
-            AgentAccess::Fill
-        }
+        (ItemType::Login, None, url) => e.kind.new_item_agents(&e.key, url),
         _ => AgentAccess::None,
     }
 }

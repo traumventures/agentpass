@@ -815,7 +815,7 @@ fn a_new_item_is_saved_without_a_passkey_and_touches_nothing_else() {
         ]
     };
 
-    // Locked: stored, sealed, and readable after the next unlock.
+    // Locked: stored, sealed, and ready to fill after the next unlock.
     let saved = d.create_item(&shown, login("web/one", "pw-one")).unwrap();
     assert!(
         saved.message.contains("after the next unlock"),
@@ -864,11 +864,32 @@ fn a_new_item_is_saved_without_a_passkey_and_touches_nothing_else() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
 
     unlock(&d, &path, &prf, 900).unwrap();
-    assert_eq!(get(&d, &path, "web/one").unwrap(), b"pw-one");
+    let fill = |key: &str| {
+        d.handle(Request::Get {
+            vault_path: path.clone(),
+            key: key.into(),
+            field: None,
+            grant: None,
+            url: Some("https://github.com/login".into()),
+        })
+        .map(|(_, s)| s.unwrap().as_slice().to_vec())
+    };
+    // A login fills into its site; agents do not read it.
+    assert_eq!(fill("web/one").unwrap(), b"pw-one");
+    assert!(get(&d, &path, "web/one").is_err());
 
-    // Unlocked: signed and readable at once.
+    // Unlocked: signed and ready at once.
     d.create_item(&shown, login("web/two", "pw-two")).unwrap();
-    assert_eq!(get(&d, &path, "web/two").unwrap(), b"pw-two");
+    assert_eq!(fill("web/two").unwrap(), b"pw-two");
+    // A bank or payment service is closed, also for its own page.
+    let mut bank = login("web/bank", "pw-bank");
+    if let proto::EditOp::Meta { url, .. } = &mut bank[0] {
+        *url = Some("https://www.paypal.com".into());
+    }
+    d.create_item(&shown, bank).unwrap();
+    assert!(get(&d, &path, "web/bank").is_err() && fill("web/bank").is_err());
+    let access = Vault::load(&path).unwrap().file.secrets["web/bank"].agent_access();
+    assert_eq!(access, vault::AgentAccess::None);
     assert_eq!(verify(&d, &path), (true, vec![]));
 }
 
@@ -981,11 +1002,11 @@ fn the_vault_page_shows_each_field_only_with_a_passkey() {
     let listed = &d.known_vaults()[0].secrets;
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].username.as_deref(), Some("leo"));
-    assert_eq!(listed[0].agents.as_deref(), Some("use"));
+    assert_eq!(listed[0].agents.as_deref(), Some("fill"));
     assert_eq!(item.kind.as_deref(), Some("login"));
     assert_eq!(item.username.as_deref(), Some("leo"));
     assert_eq!(item.fields, vec!["password", "totp"]);
-    assert_eq!(item.agents.as_deref(), Some("use"));
+    assert_eq!(item.agents.as_deref(), Some("fill"));
 
     assert!(
         reveal(&[8u8; 32], "web/GitHub", "password", false).is_err(),

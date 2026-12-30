@@ -1341,7 +1341,7 @@ impl Daemon {
                 .accept_item(&u.key, &name)
                 .map_err(|e| Fail::internal(format!("{e:#}")))?,
             None if closed => message.push_str(&format!(
-                ". It opens after `agentpass verify --accept {name}`"
+                ". It is closed to agents; confirm it with `agentpass verify --accept {name}`"
             )),
             None => message.push_str(". Ready to use after the next unlock"),
         }

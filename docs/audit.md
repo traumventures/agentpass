@@ -80,6 +80,10 @@ needs a passkey confirmation in the browser, which only the person can give.
   sealed fields. Website logins default to `fill`, banks and payment services
   (a word list on host and name, `site.rs` `is_finance`), notes and cards to
   `none`. The list is a default, not a boundary: a bank it misses is `fill`.
+- **New items** (`ItemType::new_item_agents`): `add`, `meta` on an item without
+  values, the vault page and the save offer give logins the same defaults;
+  a login without a URL is `none`. `--agents` overrides it: the value is the
+  caller's own. Existing items are never widened or narrowed by this.
 - **Bulk access** (`ConfirmAction::SetAccess`): one passkey sets the access of
   up to 300 items. The page lists every item with its site; the daemon pins
   those sites when it opens the page and writes them on confirmation, so a

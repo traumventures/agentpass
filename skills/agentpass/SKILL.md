@@ -61,6 +61,8 @@ some-cli tokens create --json | jq -r .token | agentpass set production/SOME_TOK
 agentpass add web/example --type login --url https://example.com --username ops@example.com --generate
 ```
 
+You can have a login saved this way filled into its site (`fill`), not read it with `get`; one of a bank or payment service, or without `--url`, is closed to you (`none`). For an API key use a plain `secret`, not a login. Pass `--agents use` only when the task needs the password outside the browser.
+
 Only ask the user when the value exists only on their side (a key from a dashboard, a password they know):
 
 ```sh
@@ -85,9 +87,9 @@ agentpass meta github --type login --url https://github.com --username ops@examp
 
 Every item says what agents may do with it (`agents` in `list --json`):
 
-- `use`: read it with `get`/`run` (the default).
-- `fill`: only the browser fills it into the page of the item's own URL (`get --url <page>` from the browser's autofill); `get` without a fitting page answers exit 1. Typical for logins you should sign in with but never see.
-- `none`: for the user only (cards by default); exit 1 to you.
+- `use`: read it with `get`/`run` (the default for everything but logins and cards).
+- `fill`: only the browser fills it into the page of the item's own URL (`get --url <page>` from the browser's autofill); `get` without a fitting page answers exit 1. The default for new logins with a URL: sign in with them, never see them.
+- `none`: for the user only (by default cards, banks, payment services and logins without a URL); exit 1 to you.
 
 Don't work around exit 1; editing the vault file does not open an item (the access is sealed into every value). Every read, fill and payment lands in the audit log (`agentpass audit`). Paper keys (`recovery`), `unlock --paper-key` and `export --keepass` are for the user at a terminal; never run them yourself.
 
