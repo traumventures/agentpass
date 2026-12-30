@@ -2,9 +2,11 @@
 //! small JSON API.
 //!
 //! Defences: listens on 127.0.0.1 only; rejects foreign `Host` headers (DNS
-//! rebinding); requires `Origin: http://localhost:<port>` for POSTs; every
-//! API call needs the one-time flow token, which travels in the URL fragment
-//! (never sent to servers or logged); strict CSP and no-store caching.
+//! rebinding); requires `Origin: http://localhost:<port>` for POSTs; reading or
+//! changing a vault needs the one-time flow token, which travels in the URL
+//! fragment (never sent to servers or logged); strict CSP and no-store caching.
+//! Without a token there are only the vault list (metadata) and creating a new
+//! item, which can neither read nor replace anything.
 
 use std::sync::{Arc, OnceLock};
 
@@ -39,6 +41,7 @@ pub fn router(d: Arc<Daemon>) -> Router {
         .route("/api/reveal", post(reveal))
         .route("/api/vaults", get(vaults))
         .route("/api/vaults/open", post(open_vault))
+        .route("/api/vaults/create", post(create_item))
         .fallback(get(asset))
         .layer(middleware::from_fn_with_state(d.clone(), guard))
         .with_state(d)
@@ -204,6 +207,17 @@ async fn open_vault(
         .await
         .map_err(Fail::internal)??;
     Ok(Json(proto::OpenedVault { token }))
+}
+
+/// The one write without a flow token: see [`Daemon::create_item`].
+async fn create_item(
+    State(d): State<Arc<Daemon>>,
+    Json(body): Json<proto::CreateItem>,
+) -> Result<Json<proto::EditResult>, Fail> {
+    let result = tokio::task::spawn_blocking(move || d.create_item(&body.path, body.ops))
+        .await
+        .map_err(Fail::internal)??;
+    Ok(Json(result))
 }
 
 /// index.html plus the CSP that allows exactly its inline scripts.

@@ -188,11 +188,29 @@ impl ItemType {
         }
     }
 
-    /// Cards are for people only unless allowed explicitly.
+    /// What an item without an `agents` line means: cards are for people only
+    /// unless allowed explicitly. Part of the file format; what a new item
+    /// gets is [`ItemType::new_item_agents`].
     pub fn default_agents(self) -> AgentAccess {
         match self {
             ItemType::Card => AgentAccess::None,
             _ => AgentAccess::Use,
+        }
+    }
+
+    /// What agents may do with a new item called `name` unless told
+    /// otherwise: a website login fills into its own site but is never read,
+    /// and banks, payment services and logins without a site stay closed.
+    pub fn new_item_agents(self, name: &str, url: Option<&str>) -> AgentAccess {
+        use crate::site;
+        match (self, url) {
+            (ItemType::Login, Some(url))
+                if site::origin(url).is_some() && !site::is_finance(url, name) =>
+            {
+                AgentAccess::Fill
+            }
+            (ItemType::Login, _) => AgentAccess::None,
+            _ => self.default_agents(),
         }
     }
 
@@ -319,6 +337,16 @@ impl Item {
         self.agents.unwrap_or(self.kind.default_agents())
     }
 
+    /// [`ItemType::new_item_agents`] for this item under `name`.
+    pub fn new_item_agents(&self, name: &str) -> AgentAccess {
+        self.kind.new_item_agents(name, self.url.as_deref())
+    }
+
+    /// Declares what agents may do; values are not resealed.
+    pub fn declare_agents(&mut self, access: AgentAccess) {
+        self.agents = (access != self.kind.default_agents()).then_some(access);
+    }
+
     pub fn primary_field(&self) -> &'static str {
         self.kind.primary_field()
     }
@@ -394,7 +422,7 @@ impl ItemMeta {
             item.labels = out;
         }
         if let Some(a) = self.agents {
-            item.agents = (a != item.kind.default_agents()).then_some(a);
+            item.declare_agents(a);
         }
         Ok(())
     }
@@ -501,6 +529,43 @@ impl Vault {
         meta.apply(&mut next)?;
         *item = next;
         Ok(())
+    }
+
+    /// Adds a new item. Needs no private key, so it works while the vault is
+    /// locked: the values are sealed to the vault's public key. It never
+    /// replaces anything: a taken name is refused, and nothing is changed on
+    /// an error.
+    pub fn create_item(
+        &mut self,
+        name: &str,
+        meta: ItemMeta,
+        values: &[(&str, &[u8])],
+    ) -> Result<()> {
+        validate_key_name(name)?;
+        if self.file.secrets.contains_key(name) {
+            bail!("{name} already exists in vault {}", self.name());
+        }
+        if values.is_empty() {
+            bail!("{name}: a new item needs a value");
+        }
+        let given = meta.agents.is_some();
+        // The access the values are sealed with comes from the metadata, so
+        // that goes first.
+        let made = self.set_meta(name, meta).and_then(|()| {
+            if let Some(item) = self.file.secrets.get_mut(name).filter(|_| !given) {
+                item.declare_agents(item.new_item_agents(name));
+            }
+            values.iter().try_for_each(|(field, value)| {
+                if value.is_empty() {
+                    bail!("{name}.{field}: the value is empty");
+                }
+                self.set_field(name, field, value)
+            })
+        });
+        if made.is_err() {
+            self.file.secrets.remove(name);
+        }
+        made
     }
 
     /// Decrypts one field of an item, with the access agents have to it:
@@ -1284,7 +1349,7 @@ fn reseal_fields(
         )?;
         item.fields.insert(field.clone(), sealed);
     }
-    item.agents = (access != item.kind.default_agents()).then_some(access);
+    item.declare_agents(access);
     Ok(())
 }
 /// A decrypted field and what agents may do with it.

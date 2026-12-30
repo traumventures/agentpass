@@ -228,6 +228,7 @@ fn decode(v: &str) -> Option<String> {
 /// `&save&user=<name>` opens it on a new login for that site instead (Werk
 /// Desktop's offer after a sign-in): the person types the password here, so it
 /// reaches the vault without passing through the browser that offered it.
+/// Saving needs no passkey (see [`api::create_item`]).
 #[derive(Clone, Default, PartialEq)]
 pub struct Popup {
     pub on: bool,
@@ -267,10 +268,11 @@ impl Popup {
     }
 
     /// The new login `?save` starts from: the site's origin, the user name the
-    /// page had, and a name no item has yet.
-    fn draft(&self, taken: &[SecretSummary]) -> Option<SecretSummary> {
+    /// page had, and a name no item has yet in any vault, so it stays free
+    /// when the person picks another one.
+    fn draft(&self, list: &[KnownVault]) -> Option<SecretSummary> {
         let host = self.site.clone().filter(|_| self.save)?;
-        let free = |k: &String| !taken.iter().any(|s| s.key == *k);
+        let free = |k: &String| !list.iter().any(|v| v.secrets.iter().any(|s| s.key == *k));
         let key = std::iter::once(host.clone())
             .chain((2..).map(|n| format!("{host}-{n}")))
             .find(free)?;
@@ -353,10 +355,10 @@ pub fn vault_page(props: &VaultPageProps) -> Html {
     let error = use_state(|| None::<String>);
     // The item picked in the list of all sources, selected once its vault is open.
     let want = use_state(|| None::<String>);
-    // The vault picked as save target (its label), shown again once it is open.
+    // The label of the vault picked from the list, shown while it asks for the passkey.
     let target = use_state(|| None::<String>);
-    // Save offer: the person asked for the list of all items instead.
-    let browse = use_state(|| false);
+    // The form for a new item, open from the start for a save offer.
+    let adding = use_state(|| props.popup.save);
 
     let load = {
         let stage = stage.clone();
@@ -380,7 +382,8 @@ pub fn vault_page(props: &VaultPageProps) -> Html {
 
     {
         let (stage, load) = (stage.clone(), load.clone());
-        let token = props.token.clone();
+        // A save offer starts at its form even where a session is still open.
+        let token = props.token.clone().filter(|_| !props.popup.save);
         use_effect_with((), move |_| match token {
             Some(t) => load.emit(t),
             None => wasm_bindgen_futures::spawn_local(async move {
@@ -423,16 +426,22 @@ pub fn vault_page(props: &VaultPageProps) -> Html {
                     });
                 })
             };
+            let on_cancel = if props.popup.save {
+                Callback::from(|_| Popup::close())
+            } else {
+                let adding = adding.clone();
+                Callback::from(move |_| adding.set(false))
+            };
             html! {
                 <>
                     if list.is_empty() {
                         <h1>{ "Vaults" }</h1>
                         <p class="muted">{ "No vault yet. Create one with " }<code>{ "agentpass setup" }</code>{ "." }</p>
-                    } else if props.popup.save && !*browse {
-                        <SaveTarget list={list.clone()} popup={props.popup.clone()} {open}
-                            browse={ { let browse = browse.clone(); Callback::from(move |_| browse.set(true)) } } />
+                    } else if *adding {
+                        <SavePage list={list.clone()} popup={props.popup.clone()} {open} {on_cancel} />
                     } else {
-                        <AllItems list={list.clone()} popup={props.popup.clone()} {open} />
+                        <AllItems list={list.clone()} popup={props.popup.clone()} {open}
+                            on_new={ { let adding = adding.clone(); Callback::from(move |_| adding.set(true)) } } />
                     }
                     if let Some(e) = &*error { <p class="error" role="alert">{ e }</p> }
                 </>
@@ -486,63 +495,141 @@ pub fn vault_page(props: &VaultPageProps) -> Html {
             }
         }
         Stage::Open(info, token) => html! {
-            <VaultView info={(**info).clone()} token={token.clone()} popup={props.popup.clone()} want={(*want).clone()}
-                label={(*target).clone()} />
+            <VaultView info={(**info).clone()} token={token.clone()} popup={props.popup.clone()} want={(*want).clone()} />
         },
     }
 }
 
 /// Back to the list of every source's items: the same address without the
-/// kept session, so the page starts over at the list.
+/// kept session and the save offer, so the page starts over at the list.
 fn all_sources() {
     let Some(w) = web_sys::window() else { return };
     let search = w.location().search().unwrap_or_default();
-    let _ = w.location().replace(&format!("/vault{search}"));
+    let rest: Vec<&str> = search
+        .trim_start_matches('?')
+        .split('&')
+        .filter(|p| !p.is_empty() && *p != "save")
+        .collect();
+    let query = if rest.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", rest.join("&"))
+    };
+    let _ = w.location().replace(&format!("/vault{query}"));
 }
 
 #[derive(Properties, PartialEq)]
-struct SaveTargetProps {
+struct SavePageProps {
     list: Vec<KnownVault>,
     popup: Popup,
     open: Callback<(String, Option<String>)>,
-    browse: Callback<()>,
+    on_cancel: Callback<()>,
 }
 
-/// The save offer's first step: which vault the new login goes into, a
-/// dropdown of every source with the likeliest preselected. Continuing opens
-/// that vault, which asks for the passkey.
-#[function_component(SaveTarget)]
-fn save_target(p: &SaveTargetProps) -> Html {
-    let (first, why) = use_memo((p.list.clone(), p.popup.clone()), |(list, popup)| {
+/// This user's login for the site, if a vault has it: its vault and name.
+fn saved_login<'a>(list: &'a [KnownVault], popup: &Popup) -> Option<(&'a KnownVault, &'a str)> {
+    let user = popup.user.as_deref()?;
+    list.iter().find_map(|v| {
+        v.secrets
+            .iter()
+            .find(|s| on_site(popup.site.as_deref(), s) && s.username.as_deref() == Some(user))
+            .map(|s| (v, s.key.as_str()))
+    })
+}
+
+/// A new item for any vault, the likeliest preselected. No vault is opened
+/// for it, so there is no passkey; only showing a saved item asks for one.
+#[function_component(SavePage)]
+fn save_page(p: &SavePageProps) -> Html {
+    let first = use_memo((p.list.clone(), p.popup.clone()), |(list, popup)| {
         suggest_vault(
             list,
             popup.site.as_deref(),
             popup.user.as_deref(),
             last_vault().as_deref(),
         )
-    })
-    .as_ref()
-    .to_owned();
+    });
+    let (first, why) = *first;
     let chosen = use_state(|| {
         p.list
             .get(first)
             .map(|v| v.path.clone())
             .unwrap_or_default()
     });
+    let saving = use_state(|| false);
+    let failed = use_state(|| None::<String>);
+    let done = use_state(|| None::<String>);
+    // Werk Desktop offers a login it could not look up too; the person may still want a second one.
+    let anyway = use_state(|| false);
+
+    let show_all = Callback::from(|_: MouseEvent| all_sources());
+    if let Some(message) = &*done {
+        return html! {
+            <div class="save-page">
+                <h2>{ "Saved" }</h2>
+                <p class="notice" role="status">{ message }</p>
+                <div class="actions">
+                    if p.popup.on {
+                        <button class="primary small" onclick={Callback::from(|_: MouseEvent| Popup::close())}>{ "Done" }</button>
+                    }
+                    <button class="btn ghost" onclick={show_all}>{ "Show all items" }</button>
+                </div>
+            </div>
+        };
+    }
+    if let Some((v, key)) = saved_login(&p.list, &p.popup).filter(|_| p.popup.save && !*anyway) {
+        let onshow = {
+            let (open, path, key) = (p.open.clone(), v.path.clone(), key.to_owned());
+            Callback::from(move |_: MouseEvent| open.emit((path.clone(), Some(key.clone()))))
+        };
+        let onanyway = {
+            let anyway = anyway.clone();
+            Callback::from(move |_: MouseEvent| anyway.set(true))
+        };
+        return html! {
+            <div class="save-page">
+                <h2>{ "This login is saved already" }</h2>
+                <p>{ "It is " }<strong>{ key }</strong>{ " in " }<strong>{ vault_label(v) }</strong>{ "." }</p>
+                <div class="actions">
+                    <button class="primary small" onclick={p.on_cancel.reform(|_| ())}>{ "Done" }</button>
+                    <button class="btn ghost" onclick={onshow}>{ "Show it" }</button>
+                    <button class="btn ghost" onclick={onanyway}>{ "Save another" }</button>
+                </div>
+            </div>
+        };
+    }
+
     let onchange = {
-        let chosen = chosen.clone();
+        let (chosen, failed) = (chosen.clone(), failed.clone());
         Callback::from(move |e: Event| {
             if let Some(s) = e.target_dyn_into::<web_sys::HtmlSelectElement>() {
                 chosen.set(s.value());
+                failed.set(None);
             }
         })
     };
-    let onsubmit = {
-        let (open, chosen) = (p.open.clone(), chosen.clone());
-        Callback::from(move |e: SubmitEvent| {
-            e.prevent_default();
-            remember_vault(&chosen);
-            open.emit(((*chosen).clone(), None));
+    let on_save = {
+        let (chosen, saving, failed, done) =
+            (chosen.clone(), saving.clone(), failed.clone(), done.clone());
+        Callback::from(move |(ops, _): (Vec<EditOp>, Sel)| {
+            let (path, saving, failed, done) = (
+                (*chosen).clone(),
+                saving.clone(),
+                failed.clone(),
+                done.clone(),
+            );
+            saving.set(true);
+            failed.set(None);
+            wasm_bindgen_futures::spawn_local(async move {
+                match api::create_item(&path, ops).await {
+                    Ok(res) => {
+                        remember_vault(&path);
+                        done.set(Some(res.message));
+                    }
+                    Err(e) => failed.set(Some(e)),
+                }
+                saving.set(false);
+            });
         })
     };
     let options = p.list.iter().map(|v| {
@@ -552,34 +639,27 @@ fn save_target(p: &SaveTargetProps) -> Html {
             </option>
         }
     });
-    let several = p.list.len() > 1;
     let picked = p.list.iter().find(|v| v.path == *chosen);
-    html! {
-        <form class="vault-form save-target" {onsubmit}>
-            <h2>{ "Save login" }</h2>
-            <p class="hint muted">
-                { match p.popup.user.as_deref() {
-                    Some(u) => format!("{u} on {}", p.popup.site.as_deref().unwrap_or_default()),
-                    None => p.popup.site.clone().unwrap_or_default(),
-                } }
-            </p>
-            <label class="field">
-                <span>{ "Vault" }</span>
-                if several {
-                    <select {onchange} aria-label="Vault to save into">{ for options }</select>
-                } else if let Some(v) = picked {
-                    <strong>{ vault_label(v) }</strong>
-                }
-            </label>
-            if several {
-                if let Some(why) = why { <p class="hint muted">{ why }</p> }
+    let hint = why.filter(|_| p.list.get(first).is_some_and(|v| v.path == *chosen));
+    let target = html! {
+        <label class="field">
+            <span>{ "Vault" }</span>
+            if p.list.len() > 1 {
+                <select {onchange} aria-label="Vault to save into">{ for options }</select>
+                if let Some(hint) = hint { <small class="muted">{ hint }</small> }
+            } else if let Some(v) = picked {
+                <strong>{ vault_label(v) }</strong>
             }
-            <div class="actions">
-                <button type="submit" class="primary small">{ "Continue" }</button>
-                <button type="button" class="btn ghost" onclick={p.browse.reform(|_| ())}>{ "Show all items" }</button>
-            </div>
-            <p class="hint muted">{ "The vault asks for your passkey next; the password is entered there." }</p>
-        </form>
+        </label>
+    };
+    let taken: Vec<String> = picked
+        .map(|v| v.secrets.iter().map(|s| s.key.clone()).collect())
+        .unwrap_or_default();
+    html! {
+        <div class="save-page">
+            <ItemForm existing={None::<SecretSummary>} draft={p.popup.draft(&p.list)} {taken} {target}
+                failed={(*failed).clone()} saving={*saving} {on_save} on_cancel={p.on_cancel.clone()} />
+        </div>
     }
 }
 
@@ -589,6 +669,7 @@ struct AllItemsProps {
     popup: Popup,
     /// Opens a vault (its path), with the item to show first.
     open: Callback<(String, Option<String>)>,
+    on_new: Callback<()>,
 }
 
 /// Every known source's items in one list from their plain-text metadata, the
@@ -684,7 +765,10 @@ fn all_items(props: &AllItemsProps) -> Html {
     html! {
         <div class={classes!("vault-app", popup.then_some("popup"))}>
             <aside class="vault-side">
-                <div class="vault-head"><strong>{ "All sources" }</strong></div>
+                <div class="vault-head">
+                    <strong>{ "All sources" }</strong>
+                    if !popup { <button class="primary small" onclick={props.on_new.reform(|_| ())}>{ "New" }</button> }
+                </div>
                 <input class="vault-search" type="search" placeholder="Search every source" value={(*query).clone()}
                     {oninput} {onkeydown} autofocus={popup} />
                 <div class="vault-items">{ list }</div>
@@ -713,9 +797,6 @@ struct ViewProps {
     /// The item to show first (picked in the list of all sources).
     #[prop_or_default]
     want: Option<String>,
-    /// The source's name when the vault was picked from the list (a vault's own name can repeat).
-    #[prop_or_default]
-    label: Option<String>,
 }
 
 #[function_component(VaultView)]
@@ -730,37 +811,18 @@ fn vault_view(props: &ViewProps) -> Html {
                 .find(|s| on_site(Some(site), s))
                 .map(|s| s.key.clone())
         });
-        // The offer comes for a login already saved when the browser could not
-        // look (vault locked there): show that one instead of a second copy.
-        let saved = props.popup.site.as_deref().and_then(|site| {
-            let user = props.popup.user.as_deref()?;
-            props
-                .info
-                .vault
-                .secrets
-                .iter()
-                .find(|s| on_site(Some(site), s) && s.username.as_deref() == Some(user))
-                .map(|s| s.key.clone())
-        });
-        let save = props.popup.save;
+
         let want = props
             .want
             .clone()
             .filter(|k| props.info.vault.secrets.iter().any(|s| s.key == *k));
-        use_state(move || match saved {
-            Some(key) if save => Sel::Item(key),
-            _ if save => Sel::New,
-            _ => want.or(first).map_or(Sel::None, Sel::Item),
-        })
+        use_state(move || want.or(first).map_or(Sel::None, Sel::Item))
     };
-    let draft = use_state(|| props.popup.draft(&props.info.vault.secrets));
+
     let shown = use_state(BTreeMap::<String, (String, Option<u64>)>::new);
     let busy = use_state(|| None::<String>);
     let error = use_state(|| None::<String>);
-    let notice = use_state(|| {
-        (props.popup.save && matches!(*sel, Sel::Item(_)))
-            .then(|| "This login is saved already.".to_owned())
-    });
+    let notice = use_state(|| None::<String>);
 
     let select = {
         let (sel, shown, error, notice) =
@@ -942,16 +1004,9 @@ fn vault_view(props: &ViewProps) -> Html {
         },
         Sel::New => {
             let taken: Vec<String> = vault.secrets.iter().map(|s| s.key.clone()).collect();
-            // From the save offer, Cancel leaves the popup: there is nothing else the person came for.
-            let on_cancel = if props.popup.save {
-                Callback::from(|_| Popup::close())
-            } else {
-                select.reform(|_| Sel::None)
-            };
             html! {
-                <ItemForm existing={None::<SecretSummary>} draft={(*draft).clone()} {taken}
-                    vault={props.label.clone().unwrap_or_else(|| vault.name.clone())}
-                    on_save={save.clone()} {on_cancel} />
+                <ItemForm existing={None::<SecretSummary>} {taken} on_save={save.clone()}
+                    on_cancel={select.reform(|_| Sel::None)} />
             }
         }
         Sel::Edit(k) => match find(k) {
@@ -982,7 +1037,7 @@ fn vault_view(props: &ViewProps) -> Html {
                     if !popup { <button class="primary small" onclick={onnew}>{ "New" }</button> }
                 </div>
                 <input class="vault-search" type="search" placeholder="Search" value={(*query).clone()}
-                    {oninput} {onkeydown} autofocus={popup && !props.popup.save} />
+                    {oninput} {onkeydown} autofocus={popup} />
                 <div class="vault-items">{ list }</div>
             </aside>
             <section class="vault-detail">
@@ -1124,9 +1179,14 @@ struct FormProps {
     /// Keys a new item may not take: saving one would change that item.
     #[prop_or_default]
     taken: Vec<String>,
-    /// The vault a new item goes into, named in the save offer.
+    /// The choice of vault for a new item, where one is still open.
     #[prop_or_default]
-    vault: String,
+    target: Html,
+    /// Why saving failed, shown next to the button.
+    #[prop_or_default]
+    failed: Option<String>,
+    #[prop_or_default]
+    saving: bool,
     on_save: Callback<(Vec<EditOp>, Sel)>,
     on_cancel: Callback<()>,
 }
@@ -1180,7 +1240,7 @@ fn item_form(p: &FormProps) -> Html {
             fields.push(f.clone());
         }
     }
-    let field_rows = fields.iter().map(|f| {
+    let mut field_rows: Vec<(String, Html)> = fields.iter().map(|f| {
         let stored = ex.fields.contains(f);
         let gone = removed.contains(f);
         let value = values.get(f).cloned().unwrap_or_default();
@@ -1214,7 +1274,7 @@ fn item_form(p: &FormProps) -> Html {
         };
         let placeholder = if stored { "unchanged" } else { "" };
         let is_password = f == "password" || f == "value";
-        html! {
+        let row = html! {
             <label class="field">
                 <span>{ field_label(f) }</span>
                 if gone {
@@ -1227,7 +1287,7 @@ fn item_form(p: &FormProps) -> Html {
                         ref={if f == "password" { pw.clone() } else { NodeRef::default() }} />
                 }
                 <span class="vf-actions">
-                    if is_password && !gone {
+                    if is_password && !gone && !from_offer {
                         <button type="button" class="btn ghost" onclick={generate_it}>{ "Generate" }</button>
                     }
                     if stored {
@@ -1237,8 +1297,9 @@ fn item_form(p: &FormProps) -> Html {
                     }
                 </span>
             </label>
-        }
-    });
+        };
+        (f.clone(), row)
+    }).collect();
 
     let onsubmit = {
         let (kind, name, url, user, desc, labels, values, removed, error) = (
@@ -1252,9 +1313,13 @@ fn item_form(p: &FormProps) -> Html {
             removed.clone(),
             error.clone(),
         );
-        let (on_save, ex, taken) = (p.on_save.clone(), ex.clone(), p.taken.clone());
+        let (on_save, ex, taken, saving) =
+            (p.on_save.clone(), ex.clone(), p.taken.clone(), p.saving);
         Callback::from(move |e: SubmitEvent| {
             e.prevent_default();
+            if saving {
+                return;
+            }
             let key = name.trim().to_owned();
             if key.is_empty() {
                 error.set(Some("The item needs a name.".into()));
@@ -1331,37 +1396,26 @@ fn item_form(p: &FormProps) -> Html {
         Callback::from(move |_: MouseEvent| gen_symbols.set(!*gen_symbols))
     };
 
-    html! {
-        <form class="vault-form" {onsubmit}>
-            <h2>{ if from_offer { "Save login" } else if is_new { "New item" } else { "Edit item" } }</h2>
-            if from_offer {
-                <p class="hint muted">
-                    { "Saves to " }<strong>{ &p.vault }</strong>{ ". " }
-                    <button type="button" class="btn ghost" onclick={Callback::from(|_: MouseEvent| all_sources())}>{ "Change vault" }</button>
-                </p>
-                <p class="hint muted">{ "Enter the password you just signed in with. This page hands it straight to agentpass." }</p>
-            }
-            <div class="chips">{ for kinds }</div>
-            <label class="field">
-                <span>{ "Name" }</span>
-                <input type="text" spellcheck="false" placeholder="e.g. web/github" value={(*name).clone()} oninput={text(&name)} />
-            </label>
-            if has_plain {
-                <label class="field">
-                    <span>{ "URL" }</span>
-                    <input type="text" spellcheck="false" value={(*url).clone()} oninput={text(&url)} />
-                </label>
-                <label class="field">
-                    <span>{ "Username" }</span>
-                    <input type="text" spellcheck="false" autocomplete="off" value={(*user).clone()} oninput={text(&user)} />
-                </label>
-            }
-            { for field_rows }
-            <div class="gen">
-                <span class="muted">{ "Generator" }</span>
-                <input type="number" min="8" max="128" value={gen_len.to_string()} oninput={onlen} />
-                <label class="check"><input type="checkbox" checked={*gen_symbols} onclick={onsym} />{ "Symbols" }</label>
-            </div>
+    let name_row = html! {
+        <label class="field">
+            <span>{ "Name" }</span>
+            <input type="text" spellcheck="false" placeholder="e.g. web/github" value={(*name).clone()} oninput={text(&name)} />
+        </label>
+    };
+    let url_row = html! {
+        <label class="field">
+            <span>{ "URL" }</span>
+            <input type="text" spellcheck="false" value={(*url).clone()} oninput={text(&url)} />
+        </label>
+    };
+    let user_row = html! {
+        <label class="field">
+            <span>{ "Username" }</span>
+            <input type="text" spellcheck="false" autocomplete="off" value={(*user).clone()} oninput={text(&user)} />
+        </label>
+    };
+    let about_rows = html! {
+        <>
             <label class="field">
                 <span>{ "Description" }</span>
                 <input type="text" value={(*desc).clone()} oninput={text(&desc)} />
@@ -1370,12 +1424,61 @@ fn item_form(p: &FormProps) -> Html {
                 <span>{ "Labels" }</span>
                 <input type="text" placeholder="comma separated" value={(*labels).clone()} oninput={text(&labels)} />
             </label>
-            if let Some(e) = &*error { <p class="error" role="alert">{ e }</p> }
+        </>
+    };
+    // The offer asks for the one thing it does not know, the password, and
+    // keeps what a sign-in rarely needs folded away.
+    let body = if from_offer {
+        let password = field_rows
+            .iter()
+            .position(|(f, _)| f == "password")
+            .map(|i| field_rows.remove(i).1);
+        html! {
+            <>
+                <p class="hint muted">{ "Enter the password you just signed in with. This page hands it straight to agentpass." }</p>
+                { user_row }
+                { for password }
+                { p.target.clone() }
+                { name_row }
+                { url_row }
+                <details class="more">
+                    <summary>{ "More fields" }</summary>
+                    { for field_rows.into_iter().map(|(_, row)| row) }
+                    { about_rows }
+                </details>
+            </>
+        }
+    } else {
+        html! {
+            <>
+                { p.target.clone() }
+                <div class="chips">{ for kinds }</div>
+                { name_row }
+                if has_plain {
+                    { url_row }
+                    { user_row }
+                }
+                { for field_rows.into_iter().map(|(_, row)| row) }
+                <div class="gen">
+                    <span class="muted">{ "Generator" }</span>
+                    <input type="number" min="8" max="128" value={gen_len.to_string()} oninput={onlen} />
+                    <label class="check"><input type="checkbox" checked={*gen_symbols} onclick={onsym} />{ "Symbols" }</label>
+                </div>
+                { about_rows }
+            </>
+        }
+    };
+
+    html! {
+        <form class="vault-form" {onsubmit}>
+            <h2>{ if from_offer { "Save login" } else if is_new { "New item" } else { "Edit item" } }</h2>
+            { body }
+            if let Some(e) = (*error).as_ref().or(p.failed.as_ref()) { <p class="error" role="alert">{ e }</p> }
             <div class="actions">
-                <button type="submit" class="primary small">{ "Save" }</button>
+                <button type="submit" class="primary small" disabled={p.saving}>{ "Save" }</button>
                 <button type="button" class="btn ghost" onclick={p.on_cancel.reform(|_| ())}>{ "Cancel" }</button>
             </div>
-            <p class="hint muted">{ "Name, URL, username, description and labels are stored in plain text; all fields above are encrypted." }</p>
+            <p class="hint muted">{ "Name, URL, username, description and labels are stored in plain text; all other fields are encrypted." }</p>
         </form>
     }
 }
@@ -1433,6 +1536,31 @@ mod tests {
             suggest_vault(&list, Some("other.de"), None, Some("/gone")),
             (0, None)
         );
+    }
+
+    #[test]
+    fn finds_the_saved_login_in_any_vault_and_drafts_a_name_free_in_all() {
+        let mut taken = secret("https://other.de", "x");
+        taken.key = "shop.de".into();
+        let list = vec![
+            vault("private", vec![taken]),
+            vault("company", vec![secret("https://login.shop.de", "boss")]),
+        ];
+        let offer = |user: Option<&str>| Popup {
+            on: true,
+            save: true,
+            site: Some("shop.de".into()),
+            origin: Some("https://shop.de".into()),
+            user: user.map(Into::into),
+        };
+        let (v, key) = saved_login(&list, &offer(Some("boss"))).unwrap();
+        assert_eq!(
+            (vault_label(v), key),
+            ("company", "https://login.shop.de-boss")
+        );
+        assert!(saved_login(&list, &offer(Some("me"))).is_none());
+        assert!(saved_login(&list, &offer(None)).is_none());
+        assert_eq!(offer(None).draft(&list).unwrap().key, "shop.de-2");
     }
 
     #[test]

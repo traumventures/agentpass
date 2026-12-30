@@ -373,7 +373,7 @@ fn values_are_never_taken_from_the_command_line() {
     let sb = Sandbox::new();
     // Values come from stdin or the generator, never from argv (shell
     // history, process list).
-    for args in [&["set", "K", "v"][..], &["add", "K"], &["put", "K"]] {
+    for args in [&["set", "K", "v"][..], &["add", "K", "v"], &["put", "K"]] {
         let out = sb.run(args, Some(b"v"));
         assert_eq!(code(&out), 2, "`{}` must be rejected", args.join(" "));
     }
@@ -618,6 +618,118 @@ fn agents_add_secrets_while_locked_without_seeing_them() {
     let list = sb.run(&["list", "--json"], None);
     let list: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
     assert_eq!(list.as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn add_stores_a_whole_new_login_while_locked_and_never_replaces_one() {
+    let mut sb = Sandbox::new();
+    sb.start_daemon();
+    let login = [
+        "add",
+        "web/shop",
+        "--type",
+        "login",
+        "--url",
+        "https://shop.example",
+        "--username",
+        "ops",
+        "--label",
+        "dev",
+    ];
+    let out = sb.run(&login, Some(b"shop-pw\n"));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(out.stdout.is_empty() && !err.contains("shop-pw"));
+    assert_eq!(code(&sb.run(&["status"], None)), 3, "must stay locked");
+
+    // A taken name is refused, also under the other names of the command.
+    let before = std::fs::read_to_string(sb.vault()).unwrap();
+    assert!(!before.contains("shop-pw"));
+    for name in ["add", "create", "save"] {
+        assert_eq!(code(&sb.run(&[name, "web/shop"], Some(b"other"))), 2);
+    }
+    assert_eq!(code(&sb.run(&["add", "EMPTY"], Some(b"\n"))), 2);
+    assert_eq!(std::fs::read_to_string(sb.vault()).unwrap(), before);
+
+    let out = sb.run(
+        &[
+            "add",
+            "web/new",
+            "--type",
+            "login",
+            "--generate",
+            "-l",
+            "20",
+            "--agents",
+            "use",
+        ],
+        None,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    sb.unlock(900);
+    // Agents fill a new login into its site, but do not read it.
+    assert_eq!(code(&sb.run(&["get", "web/shop"], None)), 1);
+    assert_eq!(sb.run(&["get", "web/new"], None).stdout.len(), 20);
+    // Signed by the unlock: autofill finds it for its site.
+    let out = sb.run(
+        &["get", "web/shop", "--url", "https://shop.example/login"],
+        None,
+    );
+    assert_eq!(out.stdout, b"shop-pw");
+}
+
+#[test]
+fn new_items_get_the_access_of_an_import_unless_asked_otherwise() {
+    let mut sb = Sandbox::new();
+    sb.start_daemon();
+    let run = |args: &[&str], input: Option<&[u8]>| {
+        let out = sb.run(args, input);
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{args:?}: {err}");
+        err
+    };
+    let access = |key: &str| {
+        let list = sb.run(&["list", "--json"], None).stdout;
+        let list: serde_json::Value = serde_json::from_slice(&list).unwrap();
+        let item = list.as_array().unwrap().iter().find(|i| i["key"] == key);
+        item.unwrap()["agents"].as_str().unwrap().to_owned()
+    };
+    let forum = ["--type", "login", "--url", "https://forum.example"];
+    let bank = ["--type", "login", "--url", "https://www.sparkasse-x.de"];
+
+    let err = run(&[&["add", "forum"][..], &forum].concat(), Some(b"pw"));
+    assert!(err.contains("fill it into its own site"), "{err}");
+    let err = run(&[&["add", "money"][..], &bank].concat(), Some(b"pw"));
+    assert!(err.contains("closed to agents"), "{err}");
+    run(&["add", "router", "--type", "login"], Some(b"pw"));
+    run(&["add", "TOKEN"], Some(b"tok"));
+    let open = [&["add", "asked"][..], &forum, &["--agents", "use"]].concat();
+    run(&open, Some(b"pw"));
+
+    // The same in two steps: metadata first, then the value.
+    run(&["meta", "later", "--type", "login"], None);
+    assert_eq!(access("later"), "none");
+    run(&["meta", "later", "--url", "https://later.example"], None);
+    run(&["set", "later"], Some(b"pw"));
+    run(&[&["meta", "later-bank"][..], &bank].concat(), None);
+    run(&["set", "later-bank"], Some(b"pw"));
+
+    for (key, want) in [
+        ("forum", "fill"),
+        ("money", "none"),
+        ("router", "none"),
+        ("TOKEN", "use"),
+        ("asked", "use"),
+        ("later", "fill"),
+        ("later-bank", "none"),
+    ] {
+        assert_eq!(access(key), want, "{key}");
+    }
 }
 
 #[test]

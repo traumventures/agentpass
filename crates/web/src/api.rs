@@ -1,8 +1,8 @@
 //! Calls to the daemon's JSON API.
 
 use agentpass_protocol::{
-    ApiError, EditOp, EditRequest, EditResult, FlowCompletion, FlowInfo, FlowResult, KnownVault,
-    OpenVault, OpenedVault, RevealRequest, RevealResult, TOKEN_HEADER,
+    ApiError, CreateItem, EditOp, EditRequest, EditResult, FlowCompletion, FlowInfo, FlowResult,
+    KnownVault, OpenVault, OpenedVault, RevealRequest, RevealResult, TOKEN_HEADER,
 };
 use gloo_net::http::{Request, Response};
 
@@ -96,6 +96,26 @@ pub async fn reveal(
 
 pub async fn vaults() -> Result<Vec<KnownVault>, String> {
     let resp = Request::get("/api/vaults").send().await.map_err(network)?;
+    if !resp.ok() {
+        return Err(error_of(resp).await);
+    }
+    resp.json()
+        .await
+        .map_err(|e| format!("Unexpected response: {e}"))
+}
+
+/// Saves one new item into a vault, locked or not. No passkey: the daemon seals
+/// the values to the vault's public key and refuses a name that is taken.
+pub async fn create_item(path: &str, ops: Vec<EditOp>) -> Result<EditResult, String> {
+    let resp = Request::post("/api/vaults/create")
+        .json(&CreateItem {
+            path: path.to_owned(),
+            ops,
+        })
+        .map_err(|e| e.to_string())?
+        .send()
+        .await
+        .map_err(network)?;
     if !resp.ok() {
         return Err(error_of(resp).await);
     }

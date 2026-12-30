@@ -235,6 +235,16 @@ pub struct OpenVault {
     pub path: String,
 }
 
+/// Body of `POST /api/vaults/create`: adds one new item to a known vault.
+/// Needs no session and no passkey, since it can neither read nor replace
+/// anything: `ops` are `Meta` and `Field` with a value, all for one key that
+/// is not taken yet. Answered with an [`EditResult`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CreateItem {
+    pub path: String,
+    pub ops: Vec<EditOp>,
+}
+
 /// Response of `POST /api/vaults/open`.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct OpenedVault {

@@ -32,7 +32,12 @@ fn clean_description(d: String) -> Option<String> {
 /// Applies `ops` to `v.file` (not saved). Returns the number of ops.
 pub fn apply(v: &mut Vault, key: &PrivateKey, mut ops: Vec<EditOp>) -> Result<usize, Fail> {
     let result = apply_inner(v, key, &ops);
-    for op in &mut ops {
+    wipe(&mut ops);
+    result
+}
+
+fn wipe(ops: &mut [EditOp]) {
+    for op in ops {
         match op {
             EditOp::Put {
                 value: Some(value), ..
@@ -43,7 +48,68 @@ pub fn apply(v: &mut Vault, key: &PrivateKey, mut ops: Vec<EditOp>) -> Result<us
             _ => {}
         }
     }
+}
+
+/// Adds the one new item `ops` describe (not saved) and returns its name.
+/// Works without the vault's key, so it takes only what cannot touch an
+/// existing item: `Meta` and `Field` with a value, all for the same key.
+pub fn create(v: &mut Vault, mut ops: Vec<EditOp>) -> Result<String, Fail> {
+    let result = create_inner(v, &ops);
+    wipe(&mut ops);
     result
+}
+
+fn create_inner(v: &mut Vault, ops: &[EditOp]) -> Result<String, Fail> {
+    let mut name: Option<&str> = None;
+    let mut meta = ItemMeta::default();
+    let mut values = Vec::new();
+    for op in ops {
+        let key = match op {
+            EditOp::Meta {
+                key,
+                kind,
+                description,
+                url,
+                username,
+                labels,
+            } => {
+                meta = ItemMeta {
+                    kind: kind
+                        .as_deref()
+                        .map(str::parse::<ItemType>)
+                        .transpose()
+                        .map_err(|e| invalid(format!("{key}: {e:#}")))?,
+                    description: description.clone(),
+                    url: url.clone(),
+                    username: username.clone(),
+                    labels: labels.clone(),
+                    agents: None,
+                };
+                key
+            }
+            EditOp::Field {
+                key,
+                field,
+                value: Some(value),
+            } => {
+                values.push((field.as_str(), value.as_bytes()));
+                key
+            }
+            _ => {
+                return Err(invalid(
+                    "only a new item can be saved without a passkey".into(),
+                ))
+            }
+        };
+        if name.is_some_and(|n| n != key) {
+            return Err(invalid("save one new item at a time".into()));
+        }
+        name = Some(key);
+    }
+    let name = name.ok_or_else(|| invalid("nothing to save".into()))?;
+    v.create_item(name, meta, &values)
+        .map_err(|e| invalid(format!("{e:#}")))?;
+    Ok(name.to_owned())
 }
 
 fn apply_inner(v: &mut Vault, key: &PrivateKey, ops: &[EditOp]) -> Result<usize, Fail> {
@@ -146,7 +212,7 @@ fn apply_inner(v: &mut Vault, key: &PrivateKey, ops: &[EditOp]) -> Result<usize,
 
 /// Meta and field ops, in their order, on the vault after the puts. Every
 /// item they touch is resealed with the access agents had to it before (a
-/// new one: its type's default) and signed: the editor never changes what
+/// new one: [`ItemType::new_item_agents`]) and signed: the editor never changes what
 /// agents may read, and an unsigned change of URL or user would close it.
 fn apply_details(
     v: &mut Vault,
@@ -157,6 +223,13 @@ fn apply_details(
 ) -> Result<(), Fail> {
     let fail = |k: &str, e: anyhow::Error| invalid(format!("{k}: {e:#}"));
     let mut touched: BTreeMap<String, Option<AgentAccess>> = BTreeMap::new();
+    // A renamed item is not new: it keeps the access it had.
+    let is_new = |k: &str| {
+        !original.contains_key(k)
+            && !ops
+                .iter()
+                .any(|op| matches!(op, EditOp::Rename { to, .. } if to == k))
+    };
     for op in ops {
         let k = match op {
             EditOp::Meta { key: k, .. } | EditOp::Field { key: k, .. } => k,
@@ -166,12 +239,12 @@ fn apply_details(
         if !touched.contains_key(k) {
             let access = match v.file.secrets.get(k) {
                 None => None,
+                Some(_) if is_new(k) => None,
                 Some(_) => match v.item_status(key, k).map_err(|e| fail(k, e))? {
                     MetaCheck::Valid => Some(v.effective_access(key, k).map_err(|e| fail(k, e))?),
                     MetaCheck::Missing if trust => {
                         Some(v.effective_access(key, k).map_err(|e| fail(k, e))?)
                     }
-                    _ if !original.contains_key(k) => None,
                     _ => {
                         return Err(invalid(format!(
                             "{k} is unverified: check it with `agentpass verify` first"
@@ -237,7 +310,7 @@ fn apply_details(
         if item.fields.is_empty() {
             return Err(invalid(format!("{k}: an item needs at least one field")));
         }
-        let access = access.unwrap_or(item.kind.default_agents());
+        let access = access.unwrap_or_else(|| item.new_item_agents(&k));
         v.reseal_item(key, &k, access)
             .map_err(|e| Fail::internal(format!("{k}: {e:#}")))?;
     }
@@ -461,12 +534,41 @@ mod tests {
         }
         assert_eq!(
             v.effective_access(&key, "web/GitHub").unwrap(),
-            AgentAccess::Use
+            AgentAccess::Fill
         );
         assert_eq!(
             v.effective_access(&key, "cards/Visa").unwrap(),
             AgentAccess::None
         );
+    }
+
+    #[test]
+    fn new_logins_are_fill_only_and_banks_closed_but_a_rename_keeps_the_access() {
+        let (_d, mut v, key) = vault();
+        let ops = vec![
+            put("web/Forum", Some("x"), None),
+            meta("web/Forum", Some("login"), Some("https://forum.example")),
+            field("web/Forum", "password", Some("pw")),
+            meta("web/Money", Some("login"), Some("https://www.paypal.com")),
+            field("web/Money", "password", Some("pw")),
+            meta("web/Router", Some("login"), None),
+            field("web/Router", "password", Some("pw")),
+            EditOp::Rename {
+                from: "A".into(),
+                to: "web/A".into(),
+            },
+            meta("web/A", Some("login"), Some("https://a.example")),
+        ];
+        apply(&mut v, &key, ops).unwrap();
+        for (k, want) in [
+            ("web/Forum", AgentAccess::Fill),
+            ("web/Money", AgentAccess::None),
+            ("web/Router", AgentAccess::None),
+            ("web/A", AgentAccess::Use),
+        ] {
+            assert_eq!(v.item_status(&key, k).unwrap(), MetaCheck::Valid, "{k}");
+            assert_eq!(v.effective_access(&key, k).unwrap(), want, "{k}");
+        }
     }
 
     #[test]

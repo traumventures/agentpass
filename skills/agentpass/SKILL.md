@@ -12,7 +12,7 @@ agentpass keeps secrets in a `*.agentpass.toml` vault (default `secrets.agentpas
 1. **Never put a secret value into your context.** Don't print, echo, `cat`, log or write it to a file, and don't capture `agentpass get` output into something you read. Pass it straight to the command that needs it:
    - pipe it: `agentpass get KEY | some-command --password-stdin`
    - or as a child process's environment: `agentpass run -e KEY -- some-command args`
-2. **Values never pass through you.** You may add secrets yourself, but only with `agentpass generate` (random value) or by piping another command's output into `agentpass set` (see below). Beyond that:
+2. **Values never pass through you.** You may add new items yourself at any time, also while the vault is locked and without asking for an unlock, but only with a random value (`agentpass generate`, `agentpass add --generate`) or by piping another command's output into `agentpass set` or `agentpass add` (see below). Beyond that:
    - never ask the user to paste a secret into the chat, a terminal, a file, an env var or a script;
    - never type a value into a command line (`echo sk_... | agentpass set` puts it in your context and shell history), and never write values into the vault file, `.env` files or anything else yourself;
    - if the user offers to paste a secret here, decline and use `agentpass request` instead.
@@ -43,7 +43,7 @@ agentpass run -e NPM_TOKEN -- npm publish
 
 ## Asking for a new secret
 
-First check whether you can create it yourself; both work while the vault is locked, need no browser step, and replace existing names only with `--force`:
+First check whether you can create it yourself. All of these work while the vault is locked and need no passkey and no browser step. `generate` and `set` replace existing names only with `--force`, `add` never does:
 
 ```sh
 # A new password, key or token you choose (database user, webhook secret, …):
@@ -56,7 +56,12 @@ agentpass generate production/SESSION_SECRET -- sh -c 'printf %s "$SESSION_SECRE
 
 # A credential another command prints (API key creation, token exchange, …):
 some-cli tokens create --json | jq -r .token | agentpass set production/SOME_TOKEN -d "..."
+
+# A whole login in one step, e.g. for an account you register yourself:
+agentpass add web/example --type login --url https://example.com --username ops@example.com --generate
 ```
+
+You can have a login saved this way filled into its site (`fill`), not read it with `get`; one of a bank or payment service, or without `--url`, is closed to you (`none`). For an API key use a plain `secret`, not a login. Pass `--agents use` only when the task needs the password outside the browser.
 
 Only ask the user when the value exists only on their side (a key from a dashboard, a password they know):
 
@@ -82,9 +87,9 @@ agentpass meta github --type login --url https://github.com --username ops@examp
 
 Every item says what agents may do with it (`agents` in `list --json`):
 
-- `use`: read it with `get`/`run` (the default).
-- `fill`: only the browser fills it into the page of the item's own URL (`get --url <page>` from the browser's autofill); `get` without a fitting page answers exit 1. Typical for logins you should sign in with but never see.
-- `none`: for the user only (cards by default); exit 1 to you.
+- `use`: read it with `get`/`run` (the default for everything but logins and cards).
+- `fill`: only the browser fills it into the page of the item's own URL (`get --url <page>` from the browser's autofill); `get` without a fitting page answers exit 1. The default for new logins with a URL: sign in with them, never see them.
+- `none`: for the user only (by default cards, banks, payment services and logins without a URL); exit 1 to you.
 
 Don't work around exit 1; editing the vault file does not open an item (the access is sealed into every value). Every read, fill and payment lands in the audit log (`agentpass audit`). Paper keys (`recovery`), `unlock --paper-key` and `export --keepass` are for the user at a terminal; never run them yourself.
 

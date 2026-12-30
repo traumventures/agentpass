@@ -790,6 +790,110 @@ fn edits_by_hand_wait_for_a_person_to_accept_them() {
 }
 
 #[test]
+fn a_new_item_is_saved_without_a_passkey_and_touches_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = daemon();
+    d.known = Some(dir.path().join("config"));
+    let prf = [8u8; 32];
+    let path = setup_vault(&d, dir.path(), &prf);
+    let shown = path.display().to_string();
+    let login = |key: &str, value: &str| {
+        vec![
+            proto::EditOp::Meta {
+                key: key.into(),
+                kind: Some("login".into()),
+                description: None,
+                url: Some("https://github.com".into()),
+                username: Some("leo".into()),
+                labels: None,
+            },
+            proto::EditOp::Field {
+                key: key.into(),
+                field: "password".into(),
+                value: Some(value.into()),
+            },
+        ]
+    };
+
+    // Locked: stored, sealed, and ready to fill after the next unlock.
+    let saved = d.create_item(&shown, login("web/one", "pw-one")).unwrap();
+    assert!(
+        saved.message.contains("after the next unlock"),
+        "{}",
+        saved.message
+    );
+    assert_eq!(saved.vault.secrets.len(), 1);
+    assert!(get(&d, &path, "web/one").is_err(), "the vault stays locked");
+    let before = std::fs::read_to_string(&path).unwrap();
+    assert!(!before.contains("pw-one"));
+
+    // Whatever could change or read a stored item is refused, and the file stays as it was.
+    let field = |key: &str, value: Option<&str>| proto::EditOp::Field {
+        key: key.into(),
+        field: "password".into(),
+        value: value.map(Into::into),
+    };
+    let mut two = login("web/two", "x");
+    two.push(field("web/one", Some("evil")));
+    for ops in [
+        login("web/one", "evil"),
+        vec![field("web/one", Some("evil"))],
+        vec![field("web/one", None)],
+        two,
+        vec![proto::EditOp::Delete {
+            key: "web/one".into(),
+        }],
+        vec![proto::EditOp::Rename {
+            from: "web/one".into(),
+            to: "web/two".into(),
+        }],
+        vec![proto::EditOp::Put {
+            key: "web/one".into(),
+            value: Some("evil".into()),
+            description: None,
+        }],
+        login("web/two", ""),
+        login("web/two", "x")[..1].to_vec(),
+        vec![],
+    ] {
+        assert!(d.create_item(&shown, ops).is_err());
+    }
+    assert!(d
+        .create_item("/elsewhere.agentpass.toml", login("web/two", "x"))
+        .is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+    unlock(&d, &path, &prf, 900).unwrap();
+    let fill = |key: &str| {
+        d.handle(Request::Get {
+            vault_path: path.clone(),
+            key: key.into(),
+            field: None,
+            grant: None,
+            url: Some("https://github.com/login".into()),
+        })
+        .map(|(_, s)| s.unwrap().as_slice().to_vec())
+    };
+    // A login fills into its site; agents do not read it.
+    assert_eq!(fill("web/one").unwrap(), b"pw-one");
+    assert!(get(&d, &path, "web/one").is_err());
+
+    // Unlocked: signed and ready at once.
+    d.create_item(&shown, login("web/two", "pw-two")).unwrap();
+    assert_eq!(fill("web/two").unwrap(), b"pw-two");
+    // A bank or payment service is closed, also for its own page.
+    let mut bank = login("web/bank", "pw-bank");
+    if let proto::EditOp::Meta { url, .. } = &mut bank[0] {
+        *url = Some("https://www.paypal.com".into());
+    }
+    d.create_item(&shown, bank).unwrap();
+    assert!(get(&d, &path, "web/bank").is_err() && fill("web/bank").is_err());
+    let access = Vault::load(&path).unwrap().file.secrets["web/bank"].agent_access();
+    assert_eq!(access, vault::AgentAccess::None);
+    assert_eq!(verify(&d, &path), (true, vec![]));
+}
+
+#[test]
 fn an_open_vault_page_opens_again_after_a_reload() {
     let dir = tempfile::tempdir().unwrap();
     let mut d = daemon();
@@ -898,11 +1002,11 @@ fn the_vault_page_shows_each_field_only_with_a_passkey() {
     let listed = &d.known_vaults()[0].secrets;
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].username.as_deref(), Some("leo"));
-    assert_eq!(listed[0].agents.as_deref(), Some("use"));
+    assert_eq!(listed[0].agents.as_deref(), Some("fill"));
     assert_eq!(item.kind.as_deref(), Some("login"));
     assert_eq!(item.username.as_deref(), Some("leo"));
     assert_eq!(item.fields, vec!["password", "totp"]);
-    assert_eq!(item.agents.as_deref(), Some("use"));
+    assert_eq!(item.agents.as_deref(), Some("fill"));
 
     assert!(
         reveal(&[8u8; 32], "web/GitHub", "password", false).is_err(),
